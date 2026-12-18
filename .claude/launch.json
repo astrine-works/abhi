@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "abhi-demo", "runtimeExecutable": "node", "runtimeArgs": ["examples/node-server.mjs"], "port": 8787 }
+  ]
+}

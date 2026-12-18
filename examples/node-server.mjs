@@ -1,0 +1,37 @@
+// Demo: a tiny site behind abhi.  node examples/node-server.mjs
+import { createServer } from "node:http";
+import { abhi } from "../src/server/index.js";
+
+const guard = abhi({
+  // new secret per restart so you can watch the checking screen again
+  secret: process.env.ABHI_SECRET || `demo-secret-${process.pid}-${Date.now()}`,
+  // ABHI_BITS=13,13,13 makes the puzzle slow enough to watch the screen.
+  pow: process.env.ABHI_BITS ? { bits: process.env.ABHI_BITS.split(",").map(Number) } : undefined,
+  // A folder with index.html (+ any css/images). Set ABHI_BLOCKED=builtin to see the default page.
+  blocked: process.env.ABHI_BLOCKED === "builtin" ? undefined : new URL("./blocked", import.meta.url).pathname,
+  log: (e) => console.log(`[abhi] ${e.type.padEnd(9)} ${e.ip || "-"} ${e.path} ${(e.reasons || []).join(" ")}${e.score !== undefined ? ` score=${e.score}` : ""}${e.ms ? ` ${e.ms}ms` : ""}`),
+});
+await guard.preload();
+
+const protect = guard.node();
+createServer((req, res) => {
+  protect(req, res, () => {
+    if (req.url === "/form" && req.method === "POST") {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", async () => {
+        const token = new URLSearchParams(body).get("abhi-token");
+        const result = await guard.validate(token);
+        res.writeHead(result.ok ? 200 : 403, { "content-type": "text/plain" });
+        res.end(result.ok ? "form accepted" : "captcha failed");
+      });
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>protected</title><style>body{font:15px/1.5 system-ui;max-width:560px;margin:80px auto;padding:0 20px}</style>
+<h1>you're in</h1><p>this page is behind abhi.</p>
+<form method="post" action="/form"><abhi-widget></abhi-widget><p><button>submit</button></p></form>
+<script src="/.abhi/widget.js" defer></script>`);
+  });
+}).listen(process.env.PORT || 8787, () => console.log(`abhi demo on http://localhost:${process.env.PORT || 8787}`));
