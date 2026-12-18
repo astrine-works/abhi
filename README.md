@@ -1,102 +1,114 @@
 # abhi
 
-Memory-hard proof-of-work bot protection. One import gives you:
+**Memory-hard proof-of-work bot protection.** abhi puts an invisible "checking your browser" screen in front of your site, and ships a one-click captcha for your forms. Crawlers, web-filter classifiers, headless browsers and scrapers get stopped. Real visitors wait about half a second.
 
-- **a gate**: an invisible "checking your browser" screen in front of your site
-- **a captcha**: `<abhi-widget>` for forms, solved with one click
+![abhi's checking screen: a thin progress ring next to the site name, then a filled check and "verified"](docs/checking.png)
 
-Crawlers that don't run JavaScript only ever see an empty checking page. Ones that do run JavaScript have to pass the environment checks *and* pay for scrypt work before they get any content.
+- **No content without a real browser.** Unverified requests get a tiny `noindex` page with nothing to scrape or categorize.
+- **Proof of work that browsers solve at native speed.** scrypt in a WASM module that abhi assembles at runtime. Native solvers get no speed edge.
+- **Sees through automation.** Puppeteer, Playwright, Selenium, jsdom and the puppeteer-extra stealth plugin get caught by in-page checks.
+- **Knows the filters.** Securly, Deledao, GoGuardian, Lightspeed, Cisco, Zscaler, Fortiguard, iboss and dozens more are blocked on sight.
+- **Zero dependencies.** One import works on Node, Express, Bun, Deno, Cloudflare Workers and Hono.
+
+## Quick start
+
+```bash
+npm install github:x8rr/abhi
+```
+
+```js
+import express from "express";
+import { abhi } from "abhi";
+
+const app = express();
+const guard = abhi({ secret: process.env.ABHI_SECRET }); // >= 16 chars, same on every instance
+
+app.use(guard.node());
+app.get("/", (req, res) => res.send("only humans see this"));
+app.listen(3000);
+```
+
+That's it. Every page is now behind the checking screen. A visitor who passes gets a signed cookie and isn't checked again for 6 hours.
+
+**Web-standard runtimes** (Bun, Deno, Cloudflare Workers, Hono: anything with `Request` / `Response`):
+
+```js
+export default {
+  async fetch(request, env, ctx) {
+    const blocked = await guard.fetch(request, { ip: request.headers.get("cf-connecting-ip") });
+    if (blocked) return blocked;           // the checking screen, a block, or an abhi endpoint
+    return new Response("only humans see this");
+  },
+};
+```
+
+**Form captcha** (for sign-ups, comments, contact forms):
+
+```html
+<script src="/.abhi/widget.js" defer></script>
+<form method="post" action="/signup">
+  <abhi-widget></abhi-widget>   <!-- adds a hidden "abhi-token" input -->
+  <button>sign up</button>
+</form>
+```
+
+```js
+const { ok } = await guard.validate(req.body["abhi-token"]); // tokens are single use
+```
 
 ## How it stops bots
 
-Layered, cheapest checks first:
+Seven layers, cheapest first. A request has to clear all of them.
 
-1. **Known bots by UA**: web filters and URL classifiers (Securly, Deledao, GoGuardian, Lightspeed, Cisco Umbrella/Talos/OpenDNS, Zscaler, Fortiguard, Palo Alto, iboss, Netsweeper, ContentKeeper, Smoothwall, Blocksi, Linewize…), security scanners, AI crawlers, SEO bots, link previewers, HTTP libraries, headless frameworks. Blocked before any challenge.
-2. **Networks**: built-in egress ranges for filter and security vendors (Cisco, Zscaler, Palo Alto, Censys). By default these get a harder puzzle and stricter checks; set them to block if you want. You can add your own datacenter / block / allow lists.
-3. **Header consistency**: browsers are very regular about `Accept-Language`, `Sec-Fetch-*`, client hints and version agreement. Scrapers that spoof a Chrome UA usually get these wrong. One example: headless Chrome with a spoofed UA sends client hints that disagree with the UA's version.
-4. **No content without JS**: an unverified request gets a tiny page with no site content and `noindex`, so classifiers have nothing to categorize.
-5. **Environment checks** inside the page:
-   - DevTools-protocol detection (Puppeteer, Playwright, Selenium 4)
-   - `navigator.webdriver` and automation globals (chromedriver `cdc_`, Playwright, Phantom…)
-   - `document.all` and real-layout checks that DOM emulators like jsdom or happy-dom can't pass
-   - JS engine fingerprint vs. claimed UA
-   - main-thread vs. worker `navigator` mismatch (catches in-page UA spoofing)
-   - **clean-realm reads**: a fresh iframe's native getters, called on the page's own `navigator` / WebGL objects, see through JS-level spoofing and stealth plugins (patched `toString` included)
-   - the worker's own view of the GPU and `navigator` (automation init-scripts don't reach workers)
+1. **Known bots by user agent.** Web filters and URL classifiers, security scanners, AI crawlers, SEO bots, link previewers, HTTP libraries and headless frameworks get blocked before any challenge. Phone models like "Cubot" and in-app browsers are deliberately not matched.
+2. **Networks.** Built-in egress ranges for filter and security vendors (Cisco, Zscaler, Palo Alto, Censys) get a harder puzzle by default, or a block if you set it. Add your own datacenter, block and allow lists.
+3. **Header consistency.** Browsers are very regular about `Accept-Language`, `Sec-Fetch-*` and client hints, and their versions agree. A Chrome UA from a scraper usually gets these wrong. One example: headless Chrome with a spoofed UA sends client hints that disagree with the UA.
+4. **No content without JS.** The checking page carries no site content. Anything that doesn't execute JavaScript stops here.
+5. **Environment checks inside the page:**
+   - DevTools-protocol detection (Puppeteer, Playwright and Selenium 4 all enable it)
+   - `navigator.webdriver` and automation globals (chromedriver `cdc_`, Playwright, Phantom, …)
+   - `document.all` and real-layout probes, which DOM emulators like jsdom and happy-dom can't pass
+   - the JS engine's own error messages vs. the browser the UA claims to be
+   - **clean-realm reads**: a fresh iframe's native getters, called on the page's own `navigator` and WebGL objects, see through JS-level spoofing, including a patched `toString`
+   - the worker's own view of the GPU and `navigator`, since automation init-scripts don't reach workers
    - no pointer device, software GPU, headless screen defaults
-6. **Proof of work**: `scrypt(N=1024, r=1)`, 128KB of memory per attempt, split into 16 sub-puzzles so solve time stays predictable. Browsers solve it with a WASM module that abhi assembles at runtime (no toolchain, no binary blob), and it runs **as fast as native OpenSSL scrypt**. Memory-hard work also shrinks the edge GPUs have. Difficulty adapts to risk: clean browsers get the easy tier, and suspicious ones get stepped up to a harder puzzle.
-7. **Aftercare**: signed, stateless tokens bound to the network (/24 or /48) and the UA. Single-use challenges with replay protection, rate limits, strike-based bans, and an invisible `nofollow` honeypot link that bans link-following crawlers.
+6. **Proof of work.** `scrypt(N=1024, r=1)` costs 128KB of memory per attempt, split into 16 sub-puzzles so solve time stays predictable. Memory-hard work also shrinks the edge GPUs have. Difficulty adapts to risk: clean browsers get the easy tier, and suspicious ones get stepped up to a harder puzzle instead of a false block.
+7. **Aftercare.** Tokens are signed, stateless, and bound to the network (/24 or /48) and the UA. Challenges are single use with replay protection. Rate limits, strike-based bans and an invisible `nofollow` honeypot link (which bans link-following crawlers) round it out.
 
-### Measured
+## Measured
 
-All on one machine (16-core x86, Chrome 150). The PoW numbers come from `node scripts/bench.mjs`. The bot runs used the real tools named.
+All runs on one machine (16-core x86, Chrome 150). Bot runs used the real tools named. PoW numbers come from `node scripts/bench.mjs`.
 
-**Against CAP (`@cap.js/server` 4.0.5, default settings), same bot for both.** The bot is a plain Node script with no browser, which solves the PoW natively:
+**vs. CAP** (`@cap.js/server` 4.0.5, defaults), with the same bot for both: a plain Node script, no browser, solving the PoW natively.
 
 | | result |
 |---|---|
-| CAP | **token issued**: solved 50 × 4-hex SHA-256 in 2.7s on one core; `validateToken` → success. CAP's server only checks the hashes. |
-| abhi | **blocked**: solved the scrypt PoW natively in 1.6s, rejected anyway because it never ran the page |
+| CAP | **token issued**: 50 × 4-hex SHA-256 solved in 2.7s on one core, and `validateToken` succeeds. CAP's server only checks the hashes. |
+| abhi | **blocked**: the scrypt PoW was solved natively in 1.6s, but the request was rejected because it never ran the page. |
 
-**Attacker's edge over a real browser, per core:**
+**Attacker's speed edge over a real browser, per core:**
 
 | | edge |
 |---|---|
-| SHA-256 PoW (CAP-style), native Rust loop vs browser JS | ~6x (5.24M/s vs 0.87M/s), more with SIMD or GPUs |
-| abhi scrypt, native OpenSSL vs browser WASM | ~1.0x (4.7k/s vs 4.7k/s) |
+| SHA-256 PoW (CAP-style): native Rust loop vs. browser JS | ~6x (5.24M/s vs. 0.87M/s), more with SIMD or GPUs |
+| abhi scrypt: native OpenSSL vs. browser WASM | **~1.0x** (4.7k/s vs. 4.7k/s) |
 
 **Clients:**
 
 | client | result |
 |---|---|
 | curl, python-requests, Go | blocked by UA, never challenged |
-| Securly, Deledao, Cisco/Talos, GoGuardian UAs | blocked by UA |
+| Securly, Deledao, Cisco, GoGuardian UAs | blocked by UA |
 | fake Chrome UA over plain HTTP | gets the empty checking page, no content |
 | headless Chrome + spoofed UA | caught before the challenge (client hints disagree with the UA) |
 | headless Chrome over CDP, Puppeteer-style | blocked, score 110 |
-| **puppeteer-extra-plugin-stealth 2.11.2**, headless | blocked, score 245 |
-| **puppeteer-extra-plugin-stealth 2.11.2**, headful on a real desktop with a GPU | blocked, score 150: stealth's patches show up as page vs worker mismatches |
-| real desktop Chrome, no automation | passes, score 0, 553ms, no step-up |
-
-
-## Use it
-
-```js
-import { abhi } from "abhi";
-
-const guard = abhi({ secret: process.env.ABHI_SECRET }); // >= 16 chars, same on every instance
-```
-
-**Node / Express / Connect**
-
-```js
-app.use(guard.node());
-```
-
-**Bun / Deno / Cloudflare Workers / Hono** (anything with `Request`/`Response`)
-
-```js
-const res = await guard.fetch(request, { ip });   // a Response to send, or null
-if (res) return res;
-```
-
-**Form captcha**
-
-```html
-<script src="/.abhi/widget.js" defer></script>
-<form method="post">
-  <abhi-widget></abhi-widget>   <!-- adds a hidden "abhi-token" input -->
-  <button>send</button>
-</form>
-```
-
-```js
-const { ok } = await guard.validate(form.get("abhi-token")); // single use
-```
+| puppeteer-extra-plugin-stealth 2.11.2, headless | blocked, score 245 |
+| puppeteer-extra-plugin-stealth 2.11.2, headful on a real desktop with a GPU | blocked, score 150: the stealth patches show up as page vs. worker mismatches |
+| real desktop Chrome, no automation | **passes**: score 0, 553ms, no step-up |
 
 ## Custom blocked screen
 
-Put an `index.html` (plus any css, images or fonts) in a folder:
+Put an `index.html`, plus any css, images or fonts, in a folder:
 
 ```js
 abhi({ secret, blocked: "./blocked" });
@@ -106,11 +118,11 @@ abhi({ secret, blocked: "./blocked" });
 - Placeholders: `{{reason}}`, `{{id}}`, `{{code}}`, `{{host}}`, `{{path}}`, `{{asset}}`, `{{time}}`.
 - `{{reason}}` is deliberately coarse. The exact failed check goes to your `log`, never to the bot.
 
-Other forms:
+There's a working example in [`examples/blocked/`](examples/blocked/index.html). Other forms:
 
 ```js
 blocked: { file: "./blocked.html" }            // a single file
-blocked: { html: "<h1>nope</h1>" }             // inline (Workers: no filesystem)
+blocked: { html: "<h1>nope</h1>" }             // inline (Workers have no filesystem)
 blocked: { redirect: true }                    // 303 to /.abhi/blocked
 blocked: { redirect: "/denied" }               // 303 to your own route (auto-exempted)
 blocked: { redirect: "https://example.com" }   // anywhere
@@ -118,7 +130,7 @@ blocked: { heading: "go away", message: "…" }  // reword the built-in page
 blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status: 403 }) }
 ```
 
-`status` (default 403), `csp` and `reload: true` (re-read the folder on every request, for dev) also work. Call `await guard.preload()` at boot to surface a bad path early. Browsers that fail the in-page checks get sent to the same screen.
+`status` (default 403), `csp` and `reload: true` (re-read the folder on every request, for development) also work. Call `await guard.preload()` at boot so a bad path fails early. Browsers that fail the in-page checks get sent to the same screen.
 
 ## Options
 
@@ -127,44 +139,65 @@ blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status:
 | `secret` | random (warns) | HMAC key for challenges and tokens |
 | `prefix` | `/.abhi` | endpoint path |
 | `tokenTTL` | `21600` | seconds a pass lasts (shorter for risky clients) |
-| `bind` | `"subnet"` | bind tokens to `"subnet"`, `"exact"` IP or `"none"` |
+| `bind` | `"subnet"` | bind tokens to the `"subnet"`, the `"exact"` IP, or `"none"` |
 | `pow` | `{ N: 1024, r: 1, count: 16, bits: [8, 10, 11] }` | scrypt cost, sub-puzzles, zero bits per risk tier |
 | `thresholds` | `{ stepUp: 30, block: 70 }` | risk score cut-offs |
-| `bots` | all `"block"` | per category: `"block"` / `"allow"` / `"verify"` (rDNS) / `"challenge"` |
+| `bots` | all `"block"` | per category: `"block"`, `"allow"`, `"verify"` (rDNS) or `"challenge"` |
 | `allowSearchEngines` | `false` | let Googlebot, Bingbot etc. through after forward-confirmed reverse DNS |
 | `ranges` | built-in filter ranges | `{ filter, datacenter, block, allow }` CIDR lists |
 | `networks` | `{ filter: "risky", datacenter: "risky" }` | action per range group |
 | `trustProxy` | `false` | `true`, a hop count, or `"cloudflare"` |
 | `protect` | all | `(ctx) => boolean`: which requests to guard |
-| `store` | in-memory | any `{ get, set, add, incr }`. Use Redis/KV when you run several instances |
+| `store` | in-memory | any `{ get, set, add, incr }`. Use Redis or KV when you run several instances. |
 | `log` | none | `(event) => void` with `type`, `ip`, `reasons`, `score`, `id` |
 | `blocked` | built-in | see above |
 | `brand` | `true` | show the small "abhi · id" footer |
 
-## Honest limits
+## Limits
 
-- Headful Chrome driven over CDP on a real desktop with a GPU, *without* stealth patches, only trips the CDP probe: it gets the harder puzzle, not a block. The same goes for a real browser with DevTools open.
-- The environment report is client-side. A bot author who reverse-engineers abhi and forges a clean report from a non-browser can pass. They still pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput. CAP has no report to forge at all.
-- No client-side check is unbeatable. A determined attacker running a real, headed browser on residential IPs can pass, but they pay full CPU per identity, and per-IP rate limits and strikes cap their throughput.
-- On-device filter **extensions** read pages after the user is already in. Server-side protection can't stop that.
-- The filter-vendor IP ranges are best-effort. Real users behind those vendors' proxies egress from them too, which is why the default is "harder", not "block".
+- **The environment report is client-side.** A bot author who reverse-engineers abhi and forges a clean report can pass. So can someone driving a real, headed browser on residential IPs. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
+- **Headful Chrome driven over CDP without stealth patches,** on a real desktop with a GPU, only trips the CDP probe. It gets the harder puzzle, not a block. The same goes for a real person with DevTools open.
+- **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.
+- **On-device filter extensions** read pages after the user is already in. Server-side protection can't stop that.
+- **The filter-vendor IP ranges are best-effort.** Real users behind those vendors' proxies egress from them too, which is why the default is "harder", not "block".
+
+## Project layout
+
+```
+src/server/   guard, risk scoring, bot database, tokens, pages, blocked screen
+src/client/   checking-screen script, environment checks, worker pool, widget
+src/shared/   scrypt (JS), the WASM ROMix emitter, signal masking
+examples/     demo server and an example blocked folder
+scripts/      build (bundles the client into src/server/assets.js) and bench
+test/         node:test suite
+```
 
 ## Develop
+
+Rebundle the browser code into `src/server/assets.js` (needs [Bun](https://bun.sh)):
 
 ```bash
 bun scripts/build.mjs
 ```
 
+Run the tests:
+
 ```bash
 npm test
 ```
+
+Serve the demo at http://localhost:8787, with the example blocked folder:
 
 ```bash
 npm run demo
 ```
 
+Compare abhi's PoW with SHA-256 PoW on your machine:
+
 ```bash
 node scripts/bench.mjs
 ```
 
-`build` rebundles the browser code into `src/server/assets.js`. `demo` serves http://localhost:8787 with the example blocked folder.
+## License
+
+[MIT](LICENSE)
