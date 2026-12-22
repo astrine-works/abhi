@@ -1,4 +1,7 @@
-// Runtime-agnostic crypto helpers (WebCrypto + optional native scrypt).
+// Runtime-agnostic crypto helpers: node:crypto where it exists (Node, Bun,
+// Deno, Workers with nodejs_compat), else WebCrypto and our own scrypt.
+// WebCrypto is a trip through a thread pool per call: 5-8x slower than
+// node:crypto on inputs this small, and every flooded request pays it.
 import { createScrypt } from "../shared/pow.js";
 import { createScryptWasm } from "../shared/wasm.js";
 
@@ -34,17 +37,29 @@ export function randomInt(min, max) {
   return min + (v % (max - min + 1));
 }
 
+let native = null;
+const loading = (async () => {
+  try {
+    const c = await import("node:crypto");
+    if ([c.scrypt, c.createHmac, c.createHash].every((f) => typeof f === "function")) native = c;
+  } catch {}
+})();
+
+/** A key for `hmac`, `seal` and `open`. */
 export async function importHmacKey(secret) {
-  return crypto.subtle.importKey("raw", typeof secret === "string" ? te.encode(secret) : secret,
-    { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+  await loading;
+  const raw = typeof secret === "string" ? te.encode(secret) : secret;
+  return native ? raw : crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 }
 
 export async function hmac(key, msg) {
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(msg)));
+  return new Uint8Array(native ? native.createHmac("sha256", key).update(msg).digest()
+    : await crypto.subtle.sign("HMAC", key, te.encode(msg)));
 }
 
 export async function sha256(msg) {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", typeof msg === "string" ? te.encode(msg) : msg));
+  return new Uint8Array(native ? native.createHash("sha256").update(msg).digest()
+    : await crypto.subtle.digest("SHA-256", te.encode(msg)));
 }
 
 export function constantTimeEqual(a, b) {
@@ -76,31 +91,17 @@ export async function open(key, domain, str) {
   }
 }
 
-// scrypt for verification: native (node:crypto, also in Bun & Deno) when
-// available, otherwise the shared pure-JS implementation.
-let nativeScrypt;
-let loading;
+// scrypt for verification. The native one runs off the main thread, so people
+// browsing don't wait while a crowd of newcomers gets verified.
 const jsCache = new Map();
 
-export async function loadScrypt() {
-  if (nativeScrypt !== undefined) return;
-  if (!loading) {
-    loading = (async () => {
-      try {
-        const c = await import("node:crypto");
-        nativeScrypt = typeof c.scryptSync === "function" ? c.scryptSync : null;
-      } catch {
-        nativeScrypt = null;
-      }
-    })();
-  }
+export async function scrypt(pass, salt, N, r) {
   await loading;
-}
-
-export function scrypt(pass, salt, N, r) {
-  if (nativeScrypt) {
-    const out = nativeScrypt(pass, salt, 32, { N, r, p: 1, maxmem: 256 * N * r + 1024 * 1024 });
-    return new Uint8Array(out.buffer, out.byteOffset, out.length);
+  if (native) {
+    return new Promise((resolve, reject) => {
+      native.scrypt(pass, salt, 32, { N, r, p: 1, maxmem: 256 * N * r + 1024 * 1024 },
+        (err, out) => (err ? reject(err) : resolve(out)));
+    });
   }
   const k = `${N}:${r}`;
   let fn = jsCache.get(k);
@@ -111,5 +112,3 @@ export function scrypt(pass, salt, N, r) {
   }
   return fn(pass, salt);
 }
-
-export const hasNativeScrypt = () => !!nativeScrypt;

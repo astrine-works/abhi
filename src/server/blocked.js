@@ -15,6 +15,7 @@
 // Placeholders in the HTML: {{id}} {{reason}} {{code}} {{host}} {{path}} {{asset}} {{time}}
 
 import { renderBlocked } from "./page.js";
+import { Reply } from "./reply.js";
 
 const TYPES = {
   html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8",
@@ -141,7 +142,7 @@ export function createBlocked(input, prefix, brand) {
     const custom = files.get("index.html");
     if (custom) {
       const html = fill(new TextDecoder().decode(custom.body), ctx, id, code);
-      return new Response(ctx.method === "HEAD" ? null : html, {
+      return new Reply(ctx.method === "HEAD" ? null : html, {
         status,
         headers: pageHeaders({ "content-security-policy": opt.csp || "frame-ancestors 'none'; base-uri 'self'; form-action 'self'" }),
       });
@@ -149,7 +150,7 @@ export function createBlocked(input, prefix, brand) {
     const html = renderBlocked({
       nonce, id, brand, title: opt.title, heading: opt.heading, message: opt.message || REASONS[code],
     });
-    return new Response(ctx.method === "HEAD" ? null : html, {
+    return new Reply(ctx.method === "HEAD" ? null : html, {
       status,
       headers: pageHeaders({
         "x-frame-options": "DENY",
@@ -174,7 +175,7 @@ export function createBlocked(input, prefix, brand) {
       }
       if (!ctx.navigation) return json(403, { error: "abhi_blocked", id }, { "x-abhi": "blocked" });
       if (opt.redirect) {
-        return new Response(null, {
+        return new Reply(null, {
           status: 303,
           headers: { location: this.url(id, code), "cache-control": "no-store", "x-robots-tag": "noindex", "x-abhi": "blocked" },
         });
@@ -193,8 +194,8 @@ export function createBlocked(input, prefix, brand) {
       let name = "";
       try { name = decodeURIComponent(sub.slice(1)); } catch {} // bad %-escape: 404
       const f = name !== "index.html" && files.get(name); // only files we loaded: no traversal possible
-      if (!f) return new Response("not found", { status: 404 });
-      return new Response(ctx.method === "HEAD" ? null : f.body, {
+      if (!f) return new Reply("not found", { status: 404, headers: { "content-type": "text/plain" } });
+      return new Reply(ctx.method === "HEAD" ? null : f.body, {
         status: 200,
         headers: { "content-type": f.type, "cache-control": "public, max-age=300", "x-content-type-options": "nosniff" },
       });

@@ -126,17 +126,6 @@ export function classifyUA(ua) {
   return null;
 }
 
-// Search engines we can verify with forward-confirmed reverse DNS.
-export const VERIFY_DOMAINS = {
-  googlebot: [".googlebot.com", ".google.com", ".googleusercontent.com"],
-  bingbot: [".search.msn.com"],
-  applebot: [".applebot.apple.com"],
-  yandex: [".yandex.ru", ".yandex.net", ".yandex.com"],
-  baidu: [".baidu.com", ".baidu.jp"],
-  yahoo: [".crawl.yahoo.net"],
-  "misc-search": [".naver.com", ".sogou.com", ".mojeek.com", ".qwant.com"],
-};
-
 // Egress / crawler ranges of web-filter and security vendors. These are
 // published or widely documented ranges, best-effort: real users behind
 // a vendor's cloud proxy egress from some of them too, which is why the

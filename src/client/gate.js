@@ -2,7 +2,7 @@
 // the real page. Progress is eased per frame so the ring never jumps.
 import { maskSignals } from "../shared/mask.js";
 import { collectSignals, watchInput } from "./signals.js";
-import { b64u, shutdown, solve, unb64u, warmup } from "./solver.js";
+import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
 
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -51,7 +51,8 @@ import { b64u, shutdown, solve, unb64u, warmup } from "./solver.js";
     }, 160);
   };
 
-  // A reload loop means cookies are blocked.
+  // A reload loop means cookies are blocked. Browsers that block all storage
+  // can't count one, but they do say so.
   const loops = (() => {
     try {
       const k = "abhi:l", now = Date.now();
@@ -61,7 +62,7 @@ import { b64u, shutdown, solve, unb64u, warmup } from "./solver.js";
       return v.length;
     } catch { return 0; }
   })();
-  if (loops > 4) {
+  if (loops > 4 || navigator.cookieEnabled === false) {
     root.dataset.s = "err";
     say("", "cookies seem to be blocked. enable them for this site to continue.");
     return;
@@ -79,15 +80,7 @@ import { b64u, shutdown, solve, unb64u, warmup } from "./solver.js";
     sig.ev = input.count;
     sig.ms = Math.round(performance.now() - t0);
     const g = b64u(maskSignals(new TextEncoder().encode(JSON.stringify(sig)), unb64u(ch.s)));
-    const res = await fetch(`${cfg.p}/verify`, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ t: ch.t, n: nonces, g, m: sig.ms }),
-    });
-    let data = {};
-    try { data = await res.json(); } catch {}
-    return data;
+    return post(`${cfg.p}/verify`, { t: ch.t, n: nonces, g, m: sig.ms });
   }
 
   function fail(text, retry) {
@@ -109,10 +102,10 @@ import { b64u, shutdown, solve, unb64u, warmup } from "./solver.js";
         setTimeout(() => {
           root.dataset.s = "ok";
           say("verified");
-          try { sessionStorage.removeItem("abhi:l"); } catch {}
           setTimeout(() => {
             document.body.classList.add("out");
-            setTimeout(() => location.replace(location.href), reduce ? 0 : 380);
+            // Not replace(location.href): with a #hash in the URL that only scrolls.
+            setTimeout(() => location.reload(), reduce ? 0 : 380);
           }, reduce ? 0 : 520);
         }, reduce ? 0 : 260);
         return;

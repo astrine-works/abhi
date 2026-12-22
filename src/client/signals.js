@@ -123,7 +123,8 @@ function devtools() {
 
 async function permissions() {
   return safe(async () => {
-    if (!navigator.permissions || !window.Notification) return false;
+    // On plain http, Firefox and Safari always report this mismatch.
+    if (!window.isSecureContext || !navigator.permissions || !window.Notification) return false;
     const st = await navigator.permissions.query({ name: "notifications" });
     return Notification.permission === "denied" && st.state === "prompt";
   }, false);

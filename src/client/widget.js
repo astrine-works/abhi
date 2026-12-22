@@ -10,7 +10,7 @@
 // Events: "abhi:solve" (detail.token), "abhi:error".
 import { maskSignals } from "../shared/mask.js";
 import { collectSignals, watchInput } from "./signals.js";
-import { b64u, shutdown, solve, unb64u, warmup } from "./solver.js";
+import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
 
 const CSS = `
 :host{display:inline-block;font:14px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color-scheme:light dark;--bg:#fff;--fg:#18181b;--mut:#71717a;--bd:#e4e4e7;--trk:#e7e5e4;--err:#dc2626}
@@ -65,10 +65,7 @@ class AbhiWidget extends HTMLElement {
     try {
       const v = __ABHI_VERSION__;
       const hi = warmup(prefix, v);
-      const post = (path, body) => fetch(prefix + path, {
-        method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-      }).then((r) => r.json());
-      let data = await post("/challenge", {});
+      let data = await post(`${prefix}/challenge`, {});
       if (!data.ok) throw new Error(data.r || "blocked");
       let ch = data.challenge, base = 0, span = 0.72, last = 0;
       for (let i = 0; i < 3; i++) {
@@ -78,7 +75,7 @@ class AbhiWidget extends HTMLElement {
         ]);
         sig.ev = input.count;
         const g = b64u(maskSignals(new TextEncoder().encode(JSON.stringify(sig)), unb64u(ch.s)));
-        data = await post("/verify", { t: ch.t, n, g });
+        data = await post(`${prefix}/verify`, { t: ch.t, n, g });
         if (data.ok) break;
         if (!data.retry) throw new Error(data.r || "failed");
         ch = data.retry;
@@ -105,6 +102,7 @@ class AbhiWidget extends HTMLElement {
 
   reset() {
     this._input.value = "";
+    this._btn.disabled = false;
     this._btn.dataset.s = "idle";
     this._label.textContent = "i'm not a robot";
     this._bar.style.strokeDashoffset = "";

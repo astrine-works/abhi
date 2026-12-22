@@ -4,7 +4,12 @@
 //   attack mode    more than `attackAt` new visitors in a minute raises the
 //                  puzzle difficulty and shortens passes for `attackMs`.
 //   load shedding  more than `maxNewPerSecond` new visitors in a second get a
-//                  tiny "try again" answer instead of a challenge.
+//                  tiny "try again" answer instead of a challenge. It carries a
+//                  signed ticket, and whoever comes back with one is counted
+//                  separately, so a flood that ignores cookies can't crowd out
+//                  the browsers that wait their turn. That lane is wider:
+//                  a challenge costs us little more than turning someone away,
+//                  and checking the answers has a limit of its own.
 //
 // Counting happens in memory, per instance, so a flood costs no store traffic.
 // Only the "we're under attack" flag is shared through the store.
@@ -12,6 +17,7 @@
 const DEFAULTS = { attackAt: 600, attackMs: 300_000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100 };
 const FLAG = "sh:attack";
 const REREAD_MS = 2000;
+const TICKET_LANE = 10; // times maxNewPerSecond
 
 export function createShield(input, store) {
   if (!input) return null;
@@ -20,8 +26,13 @@ export function createShield(input, store) {
     if (!(opt[k] >= 0)) throw new Error(`abhi: shield.${k} must be a number >= 0`);
   }
 
-  let minute = 0, inMinute = 0, second = 0, inSecond = 0;
+  let minute = 0, inMinute = 0, second = 0, newcomers = 0, returning = 0, blocks = 0;
   let attack = false, readAt = 0;
+
+  const tick = (now) => {
+    const s = Math.floor(now / 1000);
+    if (s !== second) { second = s; newcomers = returning = blocks = 0; }
+  };
 
   async function underAttack() {
     const now = Date.now();
@@ -36,13 +47,17 @@ export function createShield(input, store) {
     extraBits: opt.extraBits,
     attackPassTTL: opt.attackPassTTL,
     underAttack,
+    /** Count a blocked request. True: too many right now for the full blocked page. */
+    blocksFlooding() {
+      tick(Date.now());
+      return ++blocks > opt.maxNewPerSecond;
+    },
     /** Count a new visitor. `shed`: turn them away for now. `started`: this one tipped the site into attack mode. */
-    async arrive() {
+    async arrive(hasTicket) {
       const now = Date.now();
       if (now - minute >= 60_000) { minute = now; inMinute = 0; }
-      const s = Math.floor(now / 1000);
-      if (s !== second) { second = s; inSecond = 0; }
-      const shed = ++inSecond > opt.maxNewPerSecond;
+      tick(now);
+      const shed = hasTicket ? ++returning > opt.maxNewPerSecond * TICKET_LANE : ++newcomers > opt.maxNewPerSecond;
 
       let started = false;
       // Once per minute at most, so a long flood keeps extending the flag.

@@ -15,19 +15,25 @@
 //   // Flood protection:
 //   abhi({ secret, shield: true });
 //
+//   // A Node server with no CDN in front: see ./node.js
+//   harden(server, guard);
+//
 //   // Cloudflare Workers with shared state: see ./cloudflare.js
 //
 // See README.md for the full option list.
 
-import { FILTER_NETWORKS, VERIFY_DOMAINS } from "./bots.js";
+import { FILTER_NETWORKS } from "./bots.js";
+import { createCrawlerCheck } from "./crawlers.js";
 import { CLIENT_JS, WORKER_JS, WIDGET_JS, ASSET_VERSION } from "./assets.js";
 import {
-  b64u, constantTimeEqual, hmac, importHmacKey, loadScrypt, open, randomBytes, randomInt, scrypt, seal, sha256, unb64u,
+  b64u, constantTimeEqual, hmac, importHmacKey, open, randomBytes, randomInt, scrypt, seal, sha256, unb64u,
 } from "./crypto.js";
 import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./ip.js";
 import { renderChallenge } from "./page.js";
 import { createBlocked } from "./blocked.js";
 import { createShield } from "./shield.js";
+import { createClientLimit } from "./flood.js";
+import { Reply, toResponse } from "./reply.js";
 import { requestRisk, signalRisk } from "./risk.js";
 import { memoryStore } from "./store.js";
 import { leadingZeroBits, powInput } from "../shared/pow.js";
@@ -39,6 +45,9 @@ export { parseUA } from "./risk.js";
 
 const BOT_CATEGORIES = ["filter", "scanner", "ai", "seo", "search", "preview", "tool", "headless", "generic"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const MAX_PROVING = 64; // answers being checked at once; one takes ~16 scrypts
+const BODY_MS = 10_000; // to send an answer
+const REFUSED_WEIGHT = 6; // towards clientLimit. Browsers rarely get refused, floods always do.
 const tierFor = (score) => (score >= 40 ? 2 : score >= 20 ? 1 : 0);
 
 const DEFAULTS = {
@@ -46,6 +55,7 @@ const DEFAULTS = {
   cookie: "abhi_pass",
   tokenTTL: 6 * 3600,
   challengeTTL: 300,
+  allowSearchEngines: true,
   bind: "subnet",
   pow: { N: 1024, r: 1, count: 16, bits: [8, 10, 11] },
   thresholds: { stepUp: 30, block: 70 },
@@ -54,6 +64,7 @@ const DEFAULTS = {
   status: 403,
   rateLimit: { windowMs: 60_000, challenges: 40, verifies: 30 },
   passLimit: 1200, // requests per minute per pass
+  clientLimit: 6000, // requests per minute per client, with or without a pass
   strikes: 4,
   banMs: 3600_000,
   title: "One moment…",
@@ -70,8 +81,8 @@ export function abhi(options = {}) {
     rateLimit: { ...DEFAULTS.rateLimit, ...options.rateLimit },
   };
   cfg.bots = Object.fromEntries(BOT_CATEGORIES.map((c) => [c, "block"]));
+  if (options.allowSearchEngines ?? DEFAULTS.allowSearchEngines) cfg.bots.search = "verify";
   Object.assign(cfg.bots, options.bots);
-  if (options.allowSearchEngines) cfg.bots.search = "verify";
   validate(cfg);
 
   let secret = options.secret;
@@ -87,18 +98,55 @@ export function abhi(options = {}) {
   const rcfg = { bots: cfg.bots, networks: cfg.networks, ranges };
   const blocked = createBlocked(cfg.blocked, prefix, cfg.brand);
   const shield = createShield(cfg.shield, store);
-  let warnedNoIP = false;
+  const isCrawler = createCrawlerCheck(store);
+  const requests = cfg.clientLimit ? createClientLimit(cfg.clientLimit) : null;
+  // One check loads the script plus a worker per core, all cached afterwards.
+  const files = createClientLimit(cfg.rateLimit.challenges * 10);
+  // How often one client's ticket works, so a few patient bots can't hold the lane.
+  const tickets = createClientLimit(10);
+  const waitCookie = `${cfg.cookie}_wait`;
+  let warnedNoIP = false, warnedProxy = false;
+  let proving = 0;
 
   const banned = async (ctx) => !!ctx.client && !!(await store.get(`ban:${ctx.client}`));
-  const overLimit = async (ctx, bucket, limit, windowMs = cfg.rateLimit.windowMs) =>
-    !!ctx.client && (await store.incr(`${bucket}:${ctx.client}`, windowMs)) > limit;
+  const overLimit = async (ctx, bucket, limit, windowMs = cfg.rateLimit.windowMs) => {
+    if (!ctx.client) return false;
+    if ((await store.incr(`${bucket}:${ctx.client}`, windowMs)) > limit) return true;
+    return !!ctx.site && (await store.incr(`${bucket}:${ctx.site}`, windowMs)) > limit * 10;
+  };
 
-  // Count a visitor without a pass towards the site-wide shield.
-  async function shedding(ctx) {
-    if (!shield) return false;
-    const { shed, started } = await shield.arrive();
+  // Count a request towards `clientLimit`. Returns whether its client is over.
+  // Private addresses are exempt, because a crowd behind one is a proxy that
+  // trustProxy doesn't know about.
+  function charge(ip, weight, toCtx) {
+    if (!requests || !ip || isPrivateIP(ip)) return false;
+    const over = requests.hit(ip, weight);
+    if (over === 1) emit("block", toCtx(), { reasons: ["rate-limit:client"] });
+    return over > 0;
+  }
+
+  // The outermost check. Counts a request once, however many middlewares it meets.
+  const counted = new WeakSet();
+  function flooded(request, ip, toCtx) {
+    if (counted.has(request)) return false;
+    counted.add(request);
+    return charge(ip, 1, toCtx);
+  }
+
+  // Count a visitor without a pass towards the site-wide shield. Resolves to
+  // the answer for those who have to wait, else null.
+  async function shedding(ctx, key) {
+    if (!shield) return null;
+    const now = Date.now();
+    const ticket = await open(key, "que", readCookie(ctx.headers.get("cookie"), waitCookie));
+    const waited = !!ticket && ticket.c === ctx.client && ticket.from <= now && now < ticket.to && !tickets.hit(ctx.ip);
+    const { shed, started } = await shield.arrive(waited);
     if (started) emit("attack", ctx, { reasons: ["shield:attack-mode"] });
-    return shed;
+    if (!shed) return null;
+    // Jitter keeps the retries from arriving all at once.
+    const secs = randomInt(2, 5);
+    const next = await seal(key, "que", { c: ctx.client, from: now + secs * 1000 - 500, to: now + 60_000 });
+    return busy(ctx, secs, `${waitCookie}=${next}; Path=/; Max-Age=60; HttpOnly; SameSite=Lax${ctx.https ? "; Secure" : ""}`);
   }
 
   const emit = (type, ctx, extra) => {
@@ -138,9 +186,14 @@ export function abhi(options = {}) {
       return null;
     }
     if (risk.verdict === "verify") {
-      if (await verifyCrawler(ctx, risk.bot)) {
+      const real = await isCrawler(ctx.ip, risk.bot.name);
+      if (real) {
         emit("allow", ctx, { reasons: [...risk.reasons, "rdns:verified"] });
         return null;
+      }
+      if (real === null) { // 503: crawlers try again later, where a 403 costs a site its ranking
+        emit("block", ctx, { reasons: [...risk.reasons, "rdns:unavailable"] });
+        return busy(ctx, 5);
       }
       const id = b64u(randomBytes(6));
       emit("block", ctx, { reasons: [...risk.reasons, "rdns:failed"], id });
@@ -170,13 +223,14 @@ export function abhi(options = {}) {
     // The checking page refuses to be framed, so another site framing it can
     // only be burning this visitor's rate limit.
     if (/^i?frame$/.test(ctx.headers.get("sec-fetch-dest")) && ctx.headers.get("sec-fetch-site") === "cross-site") {
-      return new Response(null, { status: 403 });
+      return new Reply(null, { status: 403 });
     }
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) {
       emit("block", ctx, { reasons: ["rate-limit:challenge"] });
       return tooMany();
     }
-    if (await shedding(ctx)) return busy(ctx);
+    const wait = await shedding(ctx, key);
+    if (wait) return wait;
 
     const tier = tierFor(risk.score);
     const ch = await issueChallenge(key, ctx, tier, risk.score, 0, "gate");
@@ -186,7 +240,7 @@ export function abhi(options = {}) {
       config: ch.client, prefix, nonce, version: ASSET_VERSION, title: cfg.title, brand: cfg.brand,
       trap: `${prefix}/h/${await trapId(key, ctx)}`, id: ch.id, host: ctx.url.host,
     });
-    return new Response(ctx.method === "HEAD" ? null : html, {
+    return new Reply(ctx.method === "HEAD" ? null : html, {
       status: cfg.status,
       headers: pageHeaders(nonce),
     });
@@ -194,11 +248,12 @@ export function abhi(options = {}) {
 
   // ------------------------------------------------------------ endpoints
   async function endpoint(ctx, key, sub) {
-    if (sub === "/w.js" && ctx.method === "GET") return asset(WORKER_JS, ctx);
-    if (sub === "/c.js" && ctx.method === "GET") return asset(CLIENT_JS, ctx);
-    if (sub === "/widget.js" && ctx.method === "GET") return asset(WIDGET_JS, ctx);
-    if ((sub === "/blocked" || sub.startsWith("/blocked/")) && (ctx.method === "GET" || ctx.method === "HEAD")) {
-      return blocked.serve(ctx, sub.slice("/blocked".length), b64u(randomBytes(16)));
+    const isBlockedPage = sub === "/blocked" || sub.startsWith("/blocked/");
+    if (Object.hasOwn(ASSETS, sub) || isBlockedPage) {
+      if (ctx.method !== "GET" && !(isBlockedPage && ctx.method === "HEAD")) return new Reply("not found", { status: 404, headers: { "content-type": "text/plain" } });
+      // Small requests with big answers: unlimited, they'd fill our uplink.
+      if (ctx.ip && files.hit(ctx.ip) && !isPrivateIP(ctx.ip)) return tooMany();
+      return isBlockedPage ? blocked.serve(ctx, sub.slice("/blocked".length), b64u(randomBytes(16))) : asset(ASSETS[sub], ctx);
     }
     if (sub.startsWith("/h/")) {
       // Honeypot: only reachable by following an invisible, nofollow link.
@@ -208,11 +263,11 @@ export function abhi(options = {}) {
         await store.set(`ban:${ctx.client}`, 1, cfg.banMs);
         emit("ban", ctx, { reasons: ["honeypot"] });
       }
-      return new Response("not found", { status: 404, headers: { "content-type": "text/plain", "x-robots-tag": "noindex" } });
+      return new Reply("not found", { status: 404, headers: { "content-type": "text/plain", "x-robots-tag": "noindex" } });
     }
     if (sub === "/challenge" && ctx.method === "POST") return widgetChallenge(ctx, key);
     if (sub === "/verify" && ctx.method === "POST") return verify(ctx, key);
-    return new Response("not found", { status: 404 });
+    return new Reply("not found", { status: 404, headers: { "content-type": "text/plain" } });
   }
 
   async function widgetChallenge(ctx, key) {
@@ -221,7 +276,8 @@ export function abhi(options = {}) {
     const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "block" || risk.verdict === "verify") return json(403, { ok: false, r: "blocked" });
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
-    if (await shedding(ctx)) return busy(ctx);
+    const wait = await shedding(ctx, key);
+    if (wait) return wait;
     const ch = await issueChallenge(key, ctx, tierFor(risk.score), risk.score, 0, "widget");
     return json(200, { ok: true, challenge: ch.client }, { "cache-control": "no-store" });
   }
@@ -243,6 +299,17 @@ export function abhi(options = {}) {
     if (!ch) return fail(ctx, 400, "bad-challenge");
     if (!(await bindingMatches(ch.nk, ch.uh, ctx))) return fail(ctx, 403, "binding");
     if (ch.e < t0) return renew(ctx, key, ch);
+    // Before the challenge is spent: the browser sends the same answer again.
+    if (proving >= MAX_PROVING) return busy(ctx, 1);
+    proving++;
+    try {
+      return await prove(ctx, key, ch, body, t0);
+    } finally {
+      proving--;
+    }
+  }
+
+  async function prove(ctx, key, ch, body, t0) {
     if (!(await store.add(`sp:${ch.id}`, Math.max(1000, ch.e - t0 + 1000)))) return fail(ctx, 409, "replay");
 
     // Environment report.
@@ -262,10 +329,9 @@ export function abhi(options = {}) {
     if (!Array.isArray(n) || n.length !== ch.c || !n.every((x) => Number.isInteger(x) && x >= 0 && x <= 0xffffffff)) {
       return fail(ctx, 400, "bad-proof");
     }
-    await loadScrypt();
     const seed = unb64u(ch.s);
     for (let i = 0; i < ch.c; i++) {
-      const h = scrypt(powInput(seed, i, n[i]), seed, ch.n, ch.r);
+      const h = await scrypt(powInput(seed, i, n[i]), seed, ch.n, ch.r);
       if (leadingZeroBits(h) < ch.b) return fail(ctx, 403, "bad-proof", [`pow:index-${i}`], true);
     }
 
@@ -372,36 +438,9 @@ export function abhi(options = {}) {
     return b64u((await sha256(`u:${ctx.headers.get("user-agent") || ""}`)).subarray(0, 9));
   }
 
-  // ---------------------------------------------- verified search engines
-  async function verifyCrawler(ctx, bot) {
-    const domains = bot && VERIFY_DOMAINS[bot.name];
-    if (!domains || !ctx.ip) return false;
-    const cacheKey = `rdns:${ctx.ip}:${bot.name}`;
-    const cached = await store.get(cacheKey);
-    if (cached !== undefined) return cached === 1;
-    let ok = false;
-    try {
-      const dns = await import("node:dns/promises");
-      const names = await dns.reverse(ctx.ip);
-      for (const name of names) {
-        const host = name.toLowerCase().replace(/\.$/, "");
-        if (!domains.some((d) => host.endsWith(d))) continue;
-        const fwd = parseIP(ctx.ip).v === 4 ? await dns.resolve4(host) : await dns.resolve6(host);
-        const want = parseIP(ctx.ip);
-        if (fwd.some((a) => { const p = parseIP(a); return p && p.v === want.v && p.b.every((x, i) => x === want.b[i]); })) {
-          ok = true;
-          break;
-        }
-      }
-    } catch {
-      ok = false;
-    }
-    await store.set(cacheKey, ok ? 1 : 0, ok ? 86_400_000 : 3_600_000);
-    return ok;
-  }
-
   // -------------------------------------------------------------- helpers
   function deny(ctx, reason, id = b64u(randomBytes(6))) {
+    if (shield && shield.blocksFlooding()) return json(403, { error: "abhi_blocked", id }, { "x-abhi": "blocked" });
     return blocked.respond(ctx, { id, reason, nonce: b64u(randomBytes(16)), json });
   }
 
@@ -454,14 +493,23 @@ export function abhi(options = {}) {
     return new Blob(chunks).text();
   }
 
-  function fromRequest(request, info = {}) {
-    const url = new URL(request.url);
-    const headers = request.headers;
-    const ip = info.ip || clientIP(headers, info.remoteAddress, cfg.trustProxy);
+  const requestIP = (request, info = {}) => info.ip || clientIP(request.headers, info.remoteAddress, cfg.trustProxy);
+
+  function fromRequest(request, info) {
     return makeCtx({
-      method: request.method, url, headers, ip,
+      method: request.method, url: new URL(request.url), headers: request.headers, ip: requestIP(request, info),
       readBody: (max) => readCapped(request, max),
     });
+  }
+
+  function webHandler(check) {
+    return async (request, info) => {
+      const ip = requestIP(request, info), toCtx = () => fromRequest(request, info);
+      if (flooded(request, ip, toCtx)) return tooMany().toResponse();
+      const reply = await check(toCtx());
+      if (reply) charge(ip, REFUSED_WEIGHT - 1, toCtx);
+      return toResponse(reply);
+    };
   }
 
   function makeCtx(base) {
@@ -477,14 +525,30 @@ export function abhi(options = {}) {
       warnedNoIP = true;
       console.warn("[abhi] no client IP: rate limits, bans and IP binding are off. Pass { ip } to guard.fetch().");
     }
-    return { ...base, client: base.ip && clientKey(base.ip), https, secure, navigation };
+    if (!cfg.trustProxy && !warnedProxy && h.get("x-forwarded-for") && isPrivateIP(base.ip)) {
+      warnedProxy = true;
+      console.warn("[abhi] requests come through a proxy, so all visitors share its address and its rate limits. Set `trustProxy`.");
+    }
+    const client = base.ip && clientKey(base.ip);
+    // IPv6 only: the /48 around the client's /64.
+    const site = client && client.endsWith("/64") ? networkKey(base.ip, "subnet") : null;
+    return { ...base, client, site, https, secure, navigation };
   }
 
   function middleware(check) {
     return async (req, res, next) => {
       try {
-        const response = await check(fromNode(req));
-        if (response) return await sendNode(res, response);
+        // Answered before anything is parsed, and the connection goes too.
+        const ip = nodeIP(req), toCtx = () => fromNode(req);
+        if (flooded(req, ip, toCtx)) {
+          res.writeHead(429, { "retry-after": "60", "content-length": "0", connection: "close" });
+          return res.end();
+        }
+        const reply = await check(toCtx());
+        if (reply) {
+          charge(ip, REFUSED_WEIGHT - 1, toCtx);
+          return await sendNode(res, reply);
+        }
       } catch (err) {
         if (next) return next(err);
         res.statusCode = 500;
@@ -500,11 +564,11 @@ export function abhi(options = {}) {
     store,
     /** Load the custom blocked page now (so a bad path fails at boot, not on the first block). */
     preload: () => blocked.preload(),
-    handle,
+    handle: async (ctx) => toResponse(await handle(ctx)),
+    /** Is this address over `clientLimit` right now? Synchronous; used to drop connections. */
+    flooding: (ip) => !!requests && requests.over(strip(ip)) && !isPrivateIP(ip),
     /** Web-standard handler. Resolves to a Response to send, or null to let the request through. */
-    fetch(request, info) {
-      return handle(fromRequest(request, info));
-    },
+    fetch: webHandler(handle),
     /** Node / Express / Connect middleware. */
     node() {
       return middleware(handle);
@@ -523,7 +587,7 @@ export function abhi(options = {}) {
       const rule = { bucket: `api:${name ?? `${limit}/${windowMs}/${captcha}`}`, limit, windowMs, captcha };
       return {
         /** Resolves to a Response refusing the request, or null to let it through. */
-        fetch: (request, info) => checkAPI(fromRequest(request, info), rule),
+        fetch: webHandler((ctx) => checkAPI(ctx, rule)),
         node: () => middleware((ctx) => checkAPI(ctx, rule)),
       };
     },
@@ -535,13 +599,16 @@ export function abhi(options = {}) {
       if (!(await store.add(`wt:${t.id}`, 6 * 60_000))) return { ok: false, replay: true };
       return { ok: true, score: t.s };
     },
-    /** Was this request already verified (valid gate cookie)? */
+    /** Does this request carry a valid pass? Takes a Request, or Node's `req` (as in a WebSocket "upgrade"). */
     async isVerified(request, info) {
       const key = await keyP;
-      const ctx = fromRequest(request, info);
+      const ctx = typeof request.headers.get === "function" ? fromRequest(request, info) : fromNode(request);
       return !(await banned(ctx)) && !!(await passId(key, ctx));
     },
   };
+
+  const nodeIP = (req) =>
+    clientIP({ get: (name) => req.headers[name] || "" }, req.socket && req.socket.remoteAddress, cfg.trustProxy);
 
   function fromNode(req) {
     const headers = new Headers();
@@ -558,22 +625,23 @@ export function abhi(options = {}) {
     const url = new URL(`${tls ? "https" : "http"}://localhost${raw}`);
     url.host = host;
     const rewritten = url.pathname !== raw.split(/[?#]/, 1)[0];
-    const ip = clientIP(headers, req.socket && req.socket.remoteAddress, cfg.trustProxy);
     return makeCtx({
-      method: req.method, url, headers, ip, rewritten,
+      method: req.method, url, headers, ip: nodeIP(req), rewritten,
       readBody: (max) => new Promise((resolve, reject) => {
         if (typeof req.body === "string") return resolve(req.body);
         if (req.body instanceof Uint8Array) return resolve(Buffer.from(req.body).toString("utf8"));
         if (req.body && typeof req.body === "object") return resolve(JSON.stringify(req.body));
         // Something upstream already drained the stream: "end" will never fire.
         if (req.readableEnded) return reject(new Error("body already read"));
+        const slow = setTimeout(() => { reject(new Error("too slow")); req.destroy(); }, BODY_MS);
+        req.on("close", () => clearTimeout(slow));
         let size = 0;
         const chunks = [];
         req.on("data", (c) => {
           size += c.length;
           if (size > max) { reject(new Error("too large")); req.destroy(); } else chunks.push(c);
         });
-        req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+        req.on("end", () => { clearTimeout(slow); resolve(Buffer.concat(chunks).toString("utf8")); });
         req.on("error", reject);
       }),
     });
@@ -593,6 +661,7 @@ function validate(cfg) {
   if (!Array.isArray(bits) || !bits.length || !bits.every((b) => b >= 0 && b <= 24)) throw new Error("abhi: pow.bits must be a non-empty array of 0..24");
   if (cfg.secret !== undefined && String(cfg.secret).length < 16) throw new Error("abhi: secret must be at least 16 characters");
   if (!(cfg.passLimit === false || cfg.passLimit >= 0)) throw new Error("abhi: passLimit must be a number of requests per minute, or false");
+  if (!(cfg.clientLimit === false || cfg.clientLimit >= 1)) throw new Error("abhi: clientLimit must be a number of requests per minute, or false");
 }
 
 function buildRanges(user = {}) {
@@ -644,22 +713,21 @@ function readCookie(header, name) {
 }
 
 function json(status, obj, headers = {}) {
-  return new Response(JSON.stringify(obj), {
+  return new Reply(JSON.stringify(obj), {
     status,
     headers: { "content-type": "application/json", "cache-control": "no-store", "x-robots-tag": "noindex", ...headers },
   });
 }
 
-// Deliberately tiny, and it retries by itself. Jitter keeps the retries from
-// arriving all at once.
-function busy(ctx) {
-  const wait = String(3 + Math.floor(Math.random() * 8));
-  if (!ctx.navigation) return json(503, { ok: false, r: "busy" }, { "retry-after": wait });
-  return new Response("Busy right now. This page retries by itself.", {
+// Deliberately tiny, and it retries by itself.
+function busy(ctx, secs, cookie) {
+  const headers = { "retry-after": String(secs), ...(cookie && { "set-cookie": cookie }) };
+  if (!ctx.navigation) return json(503, { ok: false, r: "busy" }, headers);
+  return new Reply("Busy right now. This page retries by itself.", {
     status: 503,
     headers: {
       "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex",
-      "retry-after": wait, refresh: wait,
+      refresh: String(secs), ...headers,
     },
   });
 }
@@ -668,13 +736,29 @@ function tooMany() {
   return json(429, { ok: false, r: "rate-limited" }, { "retry-after": "60" });
 }
 
-function asset(code, ctx) {
+const ASSETS = { "/c.js": CLIENT_JS, "/w.js": WORKER_JS, "/widget.js": WIDGET_JS };
+const gzipped = new Map();
+
+async function gzip(text) {
+  let bytes = gzipped.get(text);
+  if (!bytes) {
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+    bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    gzipped.set(text, bytes);
+  }
+  return bytes;
+}
+
+async function asset(code, ctx) {
   // Only versioned URLs are immutable. The bare /widget.js that sites embed
   // has to pick up fixes after an upgrade.
   const versioned = ctx.url.searchParams.get("v") === ASSET_VERSION;
-  return new Response(code, {
+  const zip = typeof CompressionStream === "function" && /\bgzip\b/.test(ctx.headers.get("accept-encoding") || "");
+  return new Reply(zip ? await gzip(code) : code, {
     status: 200,
     headers: {
+      ...(zip && { "content-encoding": "gzip" }),
+      vary: "accept-encoding",
       "content-type": "text/javascript; charset=utf-8",
       "cache-control": versioned ? "public, max-age=31536000, immutable" : "public, max-age=300",
       "x-content-type-options": "nosniff",
@@ -698,18 +782,22 @@ function pageHeaders(nonce) {
   };
 }
 
-async function sendNode(res, response) {
-  const headers = {};
-  response.headers.forEach((v, k) => {
-    if (k === "set-cookie") return;
-    headers[k] = v;
-  });
-  const cookies = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : [];
-  if (!cookies.length && response.headers.get("set-cookie")) cookies.push(response.headers.get("set-cookie"));
-  if (cookies.length) headers["set-cookie"] = cookies;
-  res.writeHead(response.status, headers);
-  const body = response.body ? Buffer.from(await response.arrayBuffer()) : null;
+async function sendNode(res, reply) {
+  let { headers, body } = reply;
+  if (!(reply instanceof Reply)) { // a Response from a custom blocked handler
+    headers = {};
+    reply.headers.forEach((v, k) => { if (k !== "set-cookie") headers[k] = v; });
+    // Node before 18.15 has no getSetCookie().
+    const cookies = reply.headers.getSetCookie?.() ?? [reply.headers.get("set-cookie")].filter(Boolean);
+    if (cookies.length) headers["set-cookie"] = cookies;
+    body = body && Buffer.from(await reply.arrayBuffer());
+  }
+  if (res.req.method !== "HEAD") headers = { ...headers, "content-length": body ? Buffer.byteLength(body) : 0 };
+  res.writeHead(reply.status, headers);
   res.end(body);
+  // Refused, but still uploading. Leave a moment for the answer to be read.
+  const { req } = res;
+  if (!req.complete) setTimeout(() => { if (!req.complete) req.destroy(); }, 5000).unref();
 }
 
 export default abhi;

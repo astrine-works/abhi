@@ -17,6 +17,21 @@ export function b64u(bytes) {
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+// POST to an abhi endpoint. A server under attack answers 503 and says when to
+// come back: keep the solved puzzle and try again.
+export async function post(url, body) {
+  for (let i = 0; ; i++) {
+    const res = await fetch(url, {
+      method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (res.status !== 503 || i === 10) {
+      try { return await res.json(); } catch { return {}; }
+    }
+    const wait = (+res.headers.get("retry-after") || 1) * 1000;
+    await new Promise((r) => setTimeout(r, wait + Math.random() * 500));
+  }
+}
+
 let pool = null;
 let hello = null;
 

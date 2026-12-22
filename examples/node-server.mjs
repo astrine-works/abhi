@@ -1,6 +1,7 @@
 // Demo: a tiny site behind abhi.  node examples/node-server.mjs
 import { createServer } from "node:http";
 import { abhi } from "../src/server/index.js";
+import { harden } from "../src/server/node.js";
 
 const guard = abhi({
   // new secret per restart so you can watch the checking screen again
@@ -14,7 +15,7 @@ const guard = abhi({
 await guard.preload();
 
 const protect = guard.node();
-createServer((req, res) => {
+harden(createServer((req, res) => {
   protect(req, res, (err) => {
     // Fail closed: never serve the page when the guard itself errored.
     if (err) {
@@ -40,4 +41,4 @@ createServer((req, res) => {
 <form method="post" action="/form"><abhi-widget></abhi-widget><p><button>submit</button></p></form>
 <script src="/.abhi/widget.js" defer></script>`);
   });
-}).listen(process.env.PORT || 8787, () => console.log(`abhi demo on http://localhost:${process.env.PORT || 8787}`));
+}), guard).listen(process.env.PORT || 8787, () => console.log(`abhi demo on http://localhost:${process.env.PORT || 8787}`));

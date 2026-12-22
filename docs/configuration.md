@@ -1,0 +1,444 @@
+# Configuration
+
+Every option of `abhi()`, `harden()` and `cloudflare()`. New to abhi? Start with the [guide](guide.md).
+
+```js
+import { abhi } from "@astrine-works/abhi";
+
+const guard = abhi({
+  secret: process.env.ABHI_SECRET, // the only one you really need
+  shield: true,                    // recommended on any public site
+});
+```
+
+Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, `shield`) are merged with their defaults, so you only write what you change. Numbers and lists abhi can't work with throw when the guard is created. Unknown option names are ignored, so check your spelling.
+
+| option | default | in short |
+|---|---|---|
+| [`secret`](#secret) | random, with a warning | signs passes and puzzles |
+| [`protect`](#protect) | everything | which requests to guard |
+| [`trustProxy`](#trustproxy) | `false` | where the visitor's address comes from |
+| [`store`](#store) | in memory | shared state for more than one process |
+| [`log`](#log) | none | called for every decision |
+| [`bots`](#bots) | `"block"`, except real search engines | what happens to known bots |
+| [`allowSearchEngines`](#allowsearchengines) | `true` | let real search engines in |
+| [`ranges`](#ranges-and-networks) | web-filter ranges | lists of networks |
+| [`networks`](#ranges-and-networks) | see below | what happens to each list |
+| [`tokenTTL`](#tokenttl) | `21600` (6 hours) | how long a pass lasts, in seconds |
+| [`bind`](#bind) | `"subnet"` | what a pass is tied to |
+| [`cookie`](#cookie) | `"abhi_pass"` | name of the pass cookie |
+| [`prefix`](#prefix) | `"/.abhi"` | where abhi's own URLs live |
+| [`pow`](#pow) | `{ N: 1024, r: 1, count: 16, bits: [8, 10, 11] }` | how hard the puzzle is |
+| [`thresholds`](#thresholds) | `{ stepUp: 30, block: 70 }` | how suspicious is too suspicious |
+| [`challengeTTL`](#challengettl) | `300` | time to solve a puzzle, in seconds |
+| [`rateLimit`](#ratelimit) | `{ windowMs: 60000, challenges: 40, verifies: 30 }` | checks per client |
+| [`passLimit`](#passlimit) | `1200` | requests a minute per pass |
+| [`clientLimit`](#clientlimit) | `6000` | requests a minute per client |
+| [`limiter`](#limiter) | none | your own limit, run first |
+| [`strikes`](#strikes-and-banms) | `4` | failed checks before a ban |
+| [`banMs`](#strikes-and-banms) | `3600000` (1 hour) | how long a ban lasts |
+| [`shield`](#shield) | off | flood protection for the whole site |
+| [`blocked`](#blocked) | built-in page | what blocked visitors see |
+| [`status`](#status-title-and-brand) | `403` | HTTP status of the checking page |
+| [`title`](#status-title-and-brand) | `"One moment…"` | its tab title |
+| [`brand`](#status-title-and-brand) | `true` | the small "abhi · id" footer |
+
+A **client** in this document is one IPv4 address, or one IPv6 /64 (the smallest block a single customer gets).
+
+## Basics
+
+### `secret`
+
+The key that signs passes, puzzles and form tokens. At least 16 characters.
+
+```bash
+openssl rand -base64 32
+```
+
+- Without one, abhi makes up a random secret at every start and prints a warning. Everyone is re-checked after each restart, and several processes won't accept each other's passes.
+- Use the same secret on every instance of one site, and a different one for each site.
+- Changing it cancels every pass at once. That's also how you revoke them all.
+- Anyone who has it can make their own passes. Keep it out of your code and your repository.
+
+### `protect`
+
+Decides which requests are guarded. Return `false` to let one through untouched.
+
+```js
+abhi({ secret, protect: (ctx) => !ctx.url.pathname.startsWith("/webhooks/") });
+```
+
+It gets the [context object](reference.md#the-context-object), may be async, and isn't asked about abhi's own URLs under `prefix`. Unprotected requests still count towards [`clientLimit`](#clientlimit).
+
+- Match with a trailing slash (`/webhooks/`). `startsWith("/web")` would also open `/web-admin`.
+- To guard only part of a site, return `true` for that part: `(ctx) => ctx.url.pathname.startsWith("/admin/")`.
+- On Node, a path the URL parser had to clean up (`/webhooks/../admin`) is always guarded.
+- Never exempt by a header the client controls, such as `user-agent`.
+
+### `trustProxy`
+
+Where abhi reads the visitor's address. Getting this wrong is the most common setup mistake. [Hosting](hosting.md#behind-a-proxy-or-cdn) has full examples.
+
+| value | use it when |
+|---|---|
+| `false` | visitors connect straight to your server |
+| `true` or `1` | one proxy in front that sets `X-Forwarded-For` (Nginx, Caddy, a load balancer) |
+| `2`, `3`, … | that many proxies in a row |
+| `"cloudflare"` | Cloudflare is the only thing in front; reads `CF-Connecting-IP` |
+
+- The address is counted from the right of `X-Forwarded-For`, because only the entries your own proxies added are true.
+- If `X-Forwarded-For` is missing, `X-Real-IP` is used, then the connection's own address.
+- When set, `X-Forwarded-Proto: https` is believed too, which is what puts `Secure` on the cookies.
+- Only set it if visitors can't reach your server except through the proxy. Otherwise anyone can write their own address.
+- With `guard.fetch(request, { ip })`, the `ip` you pass always wins.
+
+abhi prints a warning if requests seem to arrive through a proxy and this isn't set.
+
+### `store`
+
+Where abhi remembers used puzzles, bans and counters. The default is this process's memory, which is right for a single process. For several processes or servers, use a shared one:
+
+| store | for |
+|---|---|
+| built-in memory | one process |
+| [`redisStore`](reference.md#redis) | several processes or servers (Redis or Valkey) |
+| [Durable Object](reference.md#cloudflare) | Cloudflare Workers |
+| [your own](reference.md#writing-your-own-store) | anything with an atomic "add if missing" |
+
+Cloudflare Workers KV doesn't work: it has no atomic add, so one solved puzzle could be used many times.
+
+### `log`
+
+Called with every decision: blocked, challenged, passed and so on. The [reference](reference.md#log-events) lists all events and reasons.
+
+```js
+abhi({ secret, log: (event) => console.log(event.type, event.ip, event.path, event.reasons) });
+```
+
+Errors you throw in it are swallowed. It runs once per refused request, so during a flood don't do anything slow in it. Clients that hit `clientLimit` are only logged once.
+
+## Who gets in
+
+### `bots`
+
+What to do with programs that say who they are in their user agent.
+
+| category | who |
+|---|---|
+| `filter` | school and company web filters (Securly, GoGuardian, Lightspeed, Cisco, Zscaler, …) |
+| `scanner` | security scanners and link checkers (VirusTotal, Censys, Shodan, nmap, …) |
+| `ai` | AI crawlers (GPTBot, ClaudeBot, CCBot, Bytespider, PerplexityBot, …) |
+| `seo` | SEO crawlers (Ahrefs, Semrush, Majestic, …) |
+| `search` | search engines (Google, Bing, Apple, Yandex, Baidu, DuckDuckGo, …) |
+| `preview` | link previews in chats and social apps (Discord, Slack, WhatsApp, X, …) |
+| `tool` | command-line tools and HTTP libraries (curl, python-requests, axios, …), or no user agent at all |
+| `headless` | headless browsers and test tools (Puppeteer, Playwright, Selenium, Lighthouse, …) |
+| `generic` | anything else that calls itself a bot, crawler, spider or uptime monitor |
+
+| action | effect |
+|---|---|
+| `"block"` | the blocked page. The default for all of them except `search`. |
+| `"challenge"` | the checking page, with 40 points of suspicion |
+| `"allow"` | straight in, no check |
+| `"verify"` | in only if DNS proves it. The default for `search`, and **only works for `search`**: any other category is blocked. |
+
+```js
+abhi({ secret, bots: { preview: "allow" } }); // links to your site get a preview again
+```
+
+`"allow"` believes the user agent, and anyone can send any user agent. Only allow a category if you'd be fine with strangers seeing those pages without a check.
+
+### `allowSearchEngines`
+
+On by default. Search engines skip the checking screen and see your pages, so your site can be found. Anyone can call themselves Googlebot, so abhi looks up the address in DNS first, and only the engine's own crawlers pass.
+
+**Turn it off for private sites**, or your pages can end up in search results:
+
+```js
+abhi({ secret, allowSearchEngines: false });
+```
+
+It's short for `bots: { search: "verify" }` or `"block"`. If you set `bots.search` yourself, that wins.
+
+- Verifiable: Google, Bing, Apple, Yandex, Baidu, Yahoo, Naver, Sogou, Mojeek and Qwant.
+- DuckDuckGo's own crawler can't be verified this way and stays blocked. Most of its results come from Bing.
+- Tools that fetch a page because a user asked, like Google Translate, don't count as crawlers and stay blocked.
+- Needs the visitor's real address, so [`trustProxy`](#trustproxy) has to be right. On Workers it needs the `nodejs_compat` flag.
+- Answers are cached: a day for yes, an hour for no. If DNS doesn't answer, or 50 lookups are already running, the crawler gets a `503` and tries again later.
+
+### `ranges` and `networks`
+
+`ranges` holds lists of networks, and `networks` says what to do with each list.
+
+```js
+abhi({
+  secret,
+  ranges: {
+    allow: ["198.51.100.7"],                                    // your office
+    block: ["203.0.113.0/24", { cidr: "2001:db8::/32", label: "bad-host" }],
+    datacenter: ["192.0.2.0/24"],                               // hosting companies
+  },
+  networks: { datacenter: "block" },
+});
+```
+
+| list | starts with | default action |
+|---|---|---|
+| `allow` | empty | `"allow"` |
+| `block` | empty | `"block"` |
+| `filter` | Cisco, Zscaler, Palo Alto and Censys ranges | `"risky"` |
+| `datacenter` | empty | `"risky"` |
+
+- `"allow"` lets them in unchecked, `"block"` blocks them, `"risky"` gives them a harder puzzle (45 points of suspicion, 30 for `datacenter`).
+- Entries are addresses or CIDR ranges, or `{ cidr, label }`. The label shows up in your log.
+- The lists are checked in the order above, and the first match counts.
+- Setting `ranges.filter` replaces the built-in list. `filter: []` turns it off. To add to it, import `FILTER_NETWORKS` and spread it.
+- Think twice before `networks: { filter: "block" }`: real people behind those companies' proxies use the same addresses.
+
+**`allow` doesn't override `bots`.** User agents are checked first, so an uptime monitor on an allowed address is still blocked for calling itself a monitor. Use [`protect`](#protect) for that:
+
+```js
+const monitors = new Set(["198.51.100.7"]);
+abhi({ secret, protect: (ctx) => !monitors.has(ctx.ip) });
+```
+
+## Passes
+
+### `tokenTTL`
+
+How long a pass lasts, in seconds. Visitors who needed the harder puzzle get a third or a quarter of it. During attack mode it's capped at `shield.attackPassTTL`.
+
+Shorter means bots have to solve puzzles more often, and so do your visitors.
+
+### `bind`
+
+What a pass is tied to, so a copied cookie doesn't work elsewhere. It's always tied to the exact user agent too, so a browser update means one new check.
+
+| value | pass works from |
+|---|---|
+| `"subnet"` | the same /24 (IPv4) or /48 (IPv6) |
+| `"exact"` | the same address. Phones that switch networks are re-checked. |
+| `"none"` | anywhere. A copied cookie works for anyone who copies the user agent. |
+
+### `cookie`
+
+Name of the pass cookie. A second one, `<name>_wait`, holds a visitor's place in line during a flood. Change it if two guarded apps share a host name.
+
+Both are `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` over HTTPS. They have no `Domain`, so `www.example.com` and `api.example.com` each need their own pass.
+
+### `prefix`
+
+The path abhi serves its scripts and endpoints from. It has to start with `/`.
+
+If you change it, change your widget too: `<script src="/_check/widget.js">` and `<abhi-widget prefix="/_check">`.
+
+If you mount the guard under a path instead of at the root, put the prefix inside that path, or abhi's own URLs never reach it:
+
+```js
+app.use("/admin", abhi({ secret, prefix: "/admin/.abhi" }).node());
+```
+
+## The puzzle and the score
+
+Every visitor gets a score. The request is scored first (headers and network), and that picks a difficulty tier. Then the page looks at the browser, and the two are added up. The [reference](reference.md#reasons-and-scores) lists what every finding is worth.
+
+### `pow`
+
+| field | default | meaning |
+|---|---|---|
+| `N` | `1024` | scrypt cost: a power of two, 16 or more |
+| `r` | `1` | scrypt block size, 1 to 16 |
+| `count` | `16` | sub-puzzles per check, 1 to 64 |
+| `bits` | `[8, 10, 11]` | difficulty per tier, each 0 to 24 |
+
+The tiers are: under 20 points, 20 to 39, and 40 or more.
+
+- **Work for the visitor:** `count × 2^bits` attempts on average, so 4,096 / 16,384 / 32,768. One desktop core does about 4,800 a second, and the browser uses up to 8. Each extra bit doubles it.
+- **Memory for the visitor:** `128 × N × r` bytes per core, so 128 KB.
+- **Work for your server:** `count` attempts per answer, about 3 ms in total. It grows with `N`, `r` and `count`, but not with `bits`. Raise `bits` first.
+
+Try it on an old phone before you ship a harder puzzle.
+
+### `thresholds`
+
+| field | default | at this score |
+|---|---|---|
+| `stepUp` | `30` | one harder puzzle before getting in |
+| `block` | `70` | blocked |
+
+Lower `block` to be stricter. Before you do, watch the scores of real visitors in your [log](#log): it's how you find out who you'd be locking out. Some findings, like `navigator.webdriver`, block at any score.
+
+### `challengeTTL`
+
+Seconds until a puzzle expires. A visitor whose puzzle expired (a laptop that went to sleep, say) gets a new one automatically.
+
+## Limits
+
+All of these answer `429` when they're hit. [Hosting](hosting.md#tuning-the-limits) has advice on choosing numbers.
+
+| option | counts | per | counted in |
+|---|---|---|---|
+| `limiter` | whatever you like | client | your code |
+| `clientLimit` | every request | client | memory of each process |
+| `rateLimit` | checks and answers | client | the store |
+| `passLimit` | requests with a pass | pass | the store |
+| [`guard.api()`](reference.md#guardapioptions) | requests to a route | client | the store |
+
+IPv6 addresses are counted by /48 as well, with 8 times the room (`clientLimit`) or 10 times (`rateLimit` and `api()`). Otherwise anyone with a /48 would have 65,536 separate allowances.
+
+### `rateLimit`
+
+| field | default | meaning |
+|---|---|---|
+| `challenges` | `40` | puzzles one client can ask for per window |
+| `verifies` | `30` | answers one client can send per window |
+| `windowMs` | `60000` | the window |
+
+abhi's own files (scripts and your blocked page) are limited to 10 times `challenges` a minute.
+
+Raise these if hundreds of people share one address, as in a school.
+
+### `passLimit`
+
+Requests a minute with one pass, so a bot that solves one puzzle can't use it for everything. `false` turns it off. If a page loads a lot of files, count them: a hundred files per page is a dozen pages a minute.
+
+### `clientLimit`
+
+Requests a minute from one client, with any number of passes or none. Over it, requests get a bare `429` before abhi does any other work, and [`harden`](#harden) closes the connections. `false` turns it off.
+
+- **A request abhi refuses counts 6 times.** Browsers rarely get refused and floods always do. A flood is cut off after about 1,000 requests.
+- Private addresses (`10.x`, `192.168.x`, localhost, …) are exempt. If all your visitors seem to come from one, that's your proxy: set `trustProxy`.
+
+### `limiter`
+
+Your own check, run before the rest of the guard. Gets the client as a string (`"203.0.113.9/32"` or `"2001:db8:1:2:0:0:0:0/64"`) and may be async. Return `false` to answer `429`.
+
+```js
+abhi({ secret, limiter: (client) => !denied.has(client) });
+```
+
+On Cloudflare, the rate limiting binding is [plugged in here](#cloudflare) for you.
+
+### `strikes` and `banMs`
+
+A client that fails its check `strikes` times within `banMs` is banned for `banMs`. Automation, a clearly wrong answer to the puzzle or a score over `block` are strikes. An expired puzzle isn't. Each strike also adds 10 points to the client's next score.
+
+Following the invisible trap link on the checking page means a ban right away. Only programs that follow every link ever find it.
+
+Private addresses are never banned. To lift a ban early, see [removing a ban](reference.md#removing-a-ban).
+
+### `shield`
+
+Protection for when the whole site is being flooded. `true`, or an object to change the numbers. People who already have a pass never notice it.
+
+```js
+abhi({ secret, shield: { attackAt: 3000, maxNewPerSecond: 500 } });
+```
+
+| field | default | meaning |
+|---|---|---|
+| `attackAt` | `600` | new visitors in a minute that start attack mode |
+| `attackMs` | `300000` | how long attack mode lasts after that |
+| `extraBits` | `2` | how much harder the puzzle gets: each one doubles the work |
+| `attackPassTTL` | `900` | longest a pass can last in attack mode, in seconds |
+| `maxNewPerSecond` | `100` | new visitors in a second before the rest wait in line |
+
+- **Waiting line.** Visitors over `maxNewPerSecond` get a tiny page that reloads itself after 2 to 5 seconds, and a signed cookie that lets them in through a separate line with 10 times the room. A flood that ignores cookies can't push them out.
+- **Blocked requests** over `maxNewPerSecond` get a one-line answer instead of your full blocked page.
+- Counts are per process. Whether attack mode is on is shared through the store.
+
+## What visitors see
+
+### `blocked`
+
+The page for blocked visitors. The easiest way is a folder with an `index.html` and any css, images and fonts it needs:
+
+```js
+abhi({ secret, blocked: "./blocked" });
+```
+
+| form | effect |
+|---|---|
+| `"./blocked"` or `{ dir: "./blocked" }` | a folder |
+| `{ file: "./blocked.html" }` | a single file |
+| `{ html: "<h1>nope</h1>" }` | inline. Use this on Workers, which have no files. |
+| `{ title, heading, message }` | the built-in page with your words |
+| `{ redirect: true }` | redirect to `/.abhi/blocked`, which shows the page |
+| `{ redirect: "/denied" }` | redirect to your own page, which abhi then leaves unprotected |
+| `{ redirect: "https://example.com" }` | redirect anywhere |
+| `{ handler: (ctx, { id, reason, code }) => new Response(…) }` | build the response yourself. Return nothing to fall back to the page. |
+
+These can be added to any of them:
+
+| field | default | meaning |
+|---|---|---|
+| `status` | `403` | HTTP status |
+| `csp` | no framing, and forms only to your own site | `Content-Security-Policy` of your page |
+| `reload` | `false` | read the files again on every request, for while you're designing |
+
+Your HTML can use these placeholders, which are escaped for you:
+
+| placeholder | value |
+|---|---|
+| `{{reason}}` | a short, deliberately vague explanation |
+| `{{code}}` | `bot`, `ban`, `crawler`, `env` or `blocked` |
+| `{{id}}` | matches the `id` in your log, so visitors can quote it to you |
+| `{{host}}`, `{{path}}` | what they asked for |
+| `{{time}}` | now, in ISO format |
+| `{{asset}}` | the folder's URL. Relative links work without it. |
+
+Details:
+
+- Files are served from `/.abhi/blocked/`. Hidden files and unknown file types are skipped. The limits are 300 files, 25 MB and 5 levels of folders.
+- Anyone can open those files, so don't put anything private in the folder.
+- Call `await guard.preload()` at startup, so a problem with the folder shows up then and not at the first block. If it can't be loaded, abhi prints a warning and uses the built-in page.
+- Requests that aren't page loads get JSON instead: `{ "error": "abhi_blocked", "id": "…" }`.
+
+[`examples/blocked`](../examples/blocked) is a working one.
+
+### `status`, `title` and `brand`
+
+The checking page's HTTP status, its tab title, and whether the "abhi · id" footer is shown (on the built-in blocked page too). Keep `status` an error code, so that caches and crawlers don't take the checking page for your content.
+
+## `harden()`
+
+```js
+import { harden } from "@astrine-works/abhi/node";
+
+harden(app.listen(3000), guard, { maxConnections: 10_000 });
+```
+
+For a Node server that visitors connect to directly. Middleware only sees complete requests. This handles clients that never complete one, or that open connections by the thousand. It takes a `node:http` or `node:https` server and returns it. Call it once, before or after `listen()`.
+
+| option | default | meaning |
+|---|---|---|
+| `maxConnections` | `5000` | open connections in total. When it's full, whoever has waited longest without asking for anything is dropped. |
+| `perClient` | `200` | open connections per client. Private addresses are exempt. |
+| `headersMs` | `10000` | time to send a complete request header |
+| `stalledMs` | `60000` | how long a client may stop reading a response |
+
+- It also refuses connections from clients over `clientLimit`.
+- Keep `maxConnections` well under the process's open file limit (`ulimit -n`).
+- Slow handlers, streaming responses that make progress, and WebSockets are left alone.
+- With `trustProxy` set, only `headersMs` applies, because every connection is your proxy's.
+- Bun and Deno have their own servers and can't use it. Put a proxy in front of those.
+
+## `cloudflare()`
+
+```js
+import { cloudflare, AbhiStore } from "@astrine-works/abhi/cloudflare";
+
+export { AbhiStore };
+const abhiFor = cloudflare({ shield: true });
+// in fetch(request, env):  const blocked = await abhiFor(env).fetch(request);
+```
+
+Takes every option of `abhi()`. These are filled in from your Worker's bindings, unless you set them:
+
+| binding | fills in | |
+|---|---|---|
+| `ABHI_SECRET` | `secret` | required |
+| `ABHI_STORE` | `store` | Durable Object namespace for `AbhiStore`. Without it, every isolate has its own memory. |
+| `ABHI_LIMIT` | `limiter` | rate limiting binding. Optional. |
+
+`trustProxy` is set to `"cloudflare"`. The Worker needs the `nodejs_compat` flag. [`examples/cloudflare`](../examples/cloudflare) has a complete `wrangler.jsonc`.

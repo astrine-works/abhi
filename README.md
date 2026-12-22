@@ -4,13 +4,20 @@
 
 ![abhi's checking screen: a thin progress ring next to the site name, then a filled check and "verified"](docs/checking.png)
 
-**New here? Read the [guide](docs/guide.md).** It covers setup, flood protection and updating in plain language. This page is the reference.
+| | |
+|---|---|
+| **[Guide](docs/guide.md)** | set it up on Express, Fastify, Node, Hono, Bun, Deno or Workers, in plain language |
+| **[Configuration](docs/configuration.md)** | every option, its default, and when to change it |
+| **[Reference](docs/reference.md)** | methods, the form widget, responses, log events, scores, stores, cookies |
+| **[Hosting](docs/hosting.md)** | Nginx, Caddy, Cloudflare or none of them, firewall rules, what to do in an attack |
 
 - **No content without a real browser.** Unverified requests get a tiny `noindex` page with nothing to scrape or categorize.
+- **Search engines still find you.** Google, Bing and others are let in after a DNS check proves it's really them. [Turn it off](docs/configuration.md#allowsearchengines) for private sites.
 - **Proof of work that browsers solve at native speed.** scrypt in a WASM module that abhi assembles at runtime. Native solvers get no speed edge.
 - **Sees through automation.** Puppeteer, Playwright, Selenium, jsdom and the puppeteer-extra stealth plugin get caught by in-page checks.
 - **Knows the filters.** Securly, Deledao, GoGuardian, Lightspeed, Cisco, Zscaler, Fortiguard, iboss and dozens more are blocked on sight.
-- **Zero dependencies.** One import works on Node, Express, Bun, Deno, Cloudflare Workers and Hono.
+- **Holds up in a flood.** Per-client limits, a waiting line for new visitors, and connection-level protection for Node servers with no CDN in front.
+- **Zero dependencies.** One import works on Node, Express, Fastify, Bun, Deno, Cloudflare Workers and Hono.
 
 ## Quick start
 
@@ -23,7 +30,10 @@ import express from "express";
 import { abhi } from "@astrine-works/abhi";
 
 const app = express();
-const guard = abhi({ secret: process.env.ABHI_SECRET }); // >= 16 chars, same on every instance
+const guard = abhi({
+  secret: process.env.ABHI_SECRET, // >= 16 chars, same on every instance
+  shield: true,                    // flood protection
+});
 
 app.use(guard.node());
 app.get("/", (req, res) => res.send("only humans see this"));
@@ -32,17 +42,27 @@ app.listen(3000);
 
 That's it. Every page is now behind the checking screen. A visitor who passes gets a signed cookie and isn't checked again for 6 hours.
 
-**Web-standard runtimes** (Bun, Deno, Hono: anything with `Request` / `Response`). On Cloudflare Workers, use [`examples/cloudflare`](examples/cloudflare), which shares state through a Durable Object.
+Before you go live:
+
+- **Private site?** Set `allowSearchEngines: false`. Real search engines are let in by default.
+- **Behind a proxy or CDN?** Set [`trustProxy`](docs/configuration.md#trustproxy), or all your visitors share one rate limit.
+- **Visitors connect straight to Node?** Add [`harden`](docs/configuration.md#harden) and the [firewall rules](docs/hosting.md#firewall-rules).
+- **Webhooks, apps or uptime monitors?** Exempt them with [`protect`](docs/configuration.md#protect).
+- **More than one process?** Share a [`store`](docs/configuration.md#store).
+
+**Web-standard servers** (Bun, Deno, Hono: anything with `Request` / `Response`):
 
 ```js
-export default {
-  async fetch(request, env, ctx) {
-    const blocked = await guard.fetch(request, { ip: request.headers.get("cf-connecting-ip") });
+Bun.serve({
+  async fetch(request, server) {
+    const blocked = await guard.fetch(request, { ip: server.requestIP(request)?.address });
     if (blocked) return blocked;           // the checking screen, a block, or an abhi endpoint
     return new Response("only humans see this");
   },
-};
+});
 ```
+
+On Cloudflare Workers, use [`examples/cloudflare`](examples/cloudflare), which shares state through a Durable Object. The [guide](docs/guide.md#set-it-up) has the rest.
 
 **Form captcha** (for sign-ups, comments, contact forms):
 
@@ -58,11 +78,11 @@ export default {
 const { ok } = await guard.validate(req.body["abhi-token"]); // tokens are single use
 ```
 
-## API endpoints and floods
+**API routes** already refuse visitors without a pass. This adds a limit per visitor:
 
-The middleware answers unverified API calls with a JSON `401`. `guard.api({ limit, windowMs, captcha, name })` adds a per-route limit, and works as `.node()` middleware or `.fetch(request, { ip })`. WebSocket upgrades don't pass through middleware, so check them with `guard.isVerified()`.
-
-Every pass is capped at `passLimit` requests a minute. `shield: true` adds attack mode (harder puzzle, shorter passes) and overflow handling for new visitors. Details are in the [guide](docs/guide.md#flood-ddos-protection).
+```js
+app.post("/api/comment", guard.api({ limit: 10 }).node(), postComment);
+```
 
 ## How it stops bots
 
@@ -70,7 +90,7 @@ Seven layers, cheapest first. A request has to clear all of them.
 
 1. **Known bots by user agent.** Web filters and URL classifiers, security scanners, AI crawlers, SEO bots, link previewers, HTTP libraries and headless frameworks get blocked before any challenge. Phone models like "Cubot" and in-app browsers are deliberately not matched.
 2. **Networks.** Built-in egress ranges for filter and security vendors (Cisco, Zscaler, Palo Alto, Censys) get a harder puzzle by default, or a block if you set it. Add your own datacenter, block and allow lists.
-3. **Header consistency.** Browsers are very regular about `Accept-Language`, `Sec-Fetch-*` and client hints, and their versions agree. A Chrome UA from a scraper usually gets these wrong. One example: headless Chrome with a spoofed UA sends client hints that disagree with the UA.
+3. **Header consistency.** Browsers are very regular about `Accept-Language`, `Sec-Fetch-*` and client hints, and their versions agree. A Chrome UA from a scraper usually gets these wrong.
 4. **No content without JS.** The checking page carries no site content. Anything that doesn't execute JavaScript stops here.
 5. **Environment checks inside the page:**
    - DevTools-protocol detection (Puppeteer, Playwright and Selenium 4 all enable it)
@@ -108,66 +128,29 @@ All runs on one machine (16-core x86, Chrome 150). Bot runs used the real tools 
 | curl, python-requests, Go | blocked by UA, never challenged |
 | Securly, Deledao, Cisco, GoGuardian UAs | blocked by UA |
 | fake Chrome UA over plain HTTP | gets the empty checking page, no content |
-| headless Chrome + spoofed UA | caught before the challenge (client hints disagree with the UA) |
+| headless Chrome + spoofed UA | gets the checking page, then blocked by the in-page checks, score 83 |
 | headless Chrome over CDP, Puppeteer-style | blocked, score 110 |
 | puppeteer-extra-plugin-stealth 2.11.2, headless | blocked, score 245 |
 | puppeteer-extra-plugin-stealth 2.11.2, headful on a real desktop with a GPU | blocked, score 150: the stealth patches show up as page vs. worker mismatches |
 | real desktop Chrome, no automation | **passes**: score 0, 553ms, no step-up |
 
-## Custom blocked screen
+**Floods, with nothing in front.** Node on one core with `shield: true`, attacked by 6 other cores from real, separate addresses. *Members* already have a pass, *visitors* are new and have to solve the puzzle. The numbers are how many got their page. Runs last 12 seconds, or 30 (†) and 25 (‡). Reproduce with [`npm run flood`](docs/hosting.md#test-it-yourself) (Linux).
 
-Put an `index.html`, plus any css, images or fonts, in a folder:
+| attack | rate | 0.3.0 members | 0.3.0 visitors | 0.4.0 members | 0.4.0 visitors |
+|---|---|---|---|---|---|
+| one address, page flood | 11k → 30k/s | 25% | 0% | 100% | 100% |
+| botnet, page flood † | 9k/s | 100% | 0% | 100% | 100% |
+| botnet that waits in line like a browser ‡ | 2.3k/s | not tested | not tested | 100% | 100% |
+| botnet, junk answers † | 6k/s | 100% | 0% | 100% | 100% |
+| 60 addresses downloading abhi's scripts | 8k → 23k/s | 24% | 0% | 100% | 100% |
+| slowloris, 12,000 connections | | 28% | 25% | 100% | 100% |
 
-```js
-abhi({ secret, blocked: "./blocked" });
-```
-
-- Files in the folder are served at `/.abhi/blocked/…`, and the page gets a `<base href>`, so `<link href="style.css">` just works.
-- Placeholders: `{{reason}}`, `{{id}}`, `{{code}}`, `{{host}}`, `{{path}}`, `{{asset}}`, `{{time}}`.
-- `{{reason}}` is deliberately coarse. The exact failed check goes to your `log`, never to the bot.
-
-There's a working example in [`examples/blocked/`](examples/blocked/index.html). Other forms:
-
-```js
-blocked: { file: "./blocked.html" }            // a single file
-blocked: { html: "<h1>nope</h1>" }             // inline (Workers have no filesystem)
-blocked: { redirect: true }                    // 303 to /.abhi/blocked
-blocked: { redirect: "/denied" }               // 303 to your own route (auto-exempted)
-blocked: { redirect: "https://example.com" }   // anywhere
-blocked: { heading: "go away", message: "…" }  // reword the built-in page
-blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status: 403 }) }
-```
-
-`status` (default 403), `csp` and `reload: true` (re-read the folder on every request, for development) also work. Call `await guard.preload()` at boot so a bad path fails early. Browsers that fail the in-page checks get sent to the same screen.
-
-## Options
-
-| option | default | |
-|---|---|---|
-| `secret` | random (warns) | HMAC key for challenges and tokens |
-| `prefix` | `/.abhi` | endpoint path |
-| `tokenTTL` | `21600` | seconds a pass lasts (shorter for risky clients) |
-| `bind` | `"subnet"` | bind tokens to the `"subnet"`, the `"exact"` IP, or `"none"` |
-| `pow` | `{ N: 1024, r: 1, count: 16, bits: [8, 10, 11] }` | scrypt cost, sub-puzzles, zero bits per risk tier |
-| `thresholds` | `{ stepUp: 30, block: 70 }` | risk score cut-offs |
-| `bots` | all `"block"` | per category: `"block"`, `"allow"`, `"verify"` (rDNS) or `"challenge"` |
-| `allowSearchEngines` | `false` | let Googlebot, Bingbot etc. through after forward-confirmed reverse DNS |
-| `ranges` | built-in filter ranges | `{ filter, datacenter, block, allow }` CIDR lists |
-| `networks` | `{ filter: "risky", datacenter: "risky" }` | action per range group |
-| `trustProxy` | `false` | `true` (one proxy), a hop count, or `"cloudflare"`. The client IP is counted from the right of `X-Forwarded-For`. Only set it if clients can't reach your server directly. |
-| `protect` | all | `(ctx) => boolean`: which requests to guard |
-| `passLimit` | `1200` | requests per minute one pass may make, or `false` |
-| `shield` | off | `true`, or `{ attackAt: 600, attackMs: 300000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100 }`. Counted per instance. |
-| `limiter` | none | `(clientKey) => boolean`, run before anything else; `false` answers `429` |
-| `rateLimit` | `{ windowMs: 60000, challenges: 40, verifies: 30 }` | per-client limits on checks and answers |
-| `store` | in-memory | any `{ get, set, add, incr }`. Share one across instances: `@astrine-works/abhi/redis`, or the Durable Object in `@astrine-works/abhi/cloudflare`. Not Workers KV: it has no atomic `add`, so solved challenges could be replayed. |
-| `log` | none | `(event) => void` with `type`, `ip`, `reasons`, `score`, `id` |
-| `blocked` | built-in | see above |
-| `brand` | `true` | show the small "abhi · id" footer |
+Members do feel a botnet flood: their median page went from 1ms to about 0.3s while it saturated the core.
 
 ## Limits
 
-- **abhi is not network-level DDoS protection.** The rate limits and shield handle request floods that reach your code. A flood that fills your uplink or connection table never does, so put a CDN or your host's DDoS filtering in front.
+- **abhi is not network-level DDoS protection.** The rate limits, shield, `harden` and firewall rules handle floods that reach your server. A flood bigger than your uplink is decided before that, and no software on the server can change it. Use a host with DDoS filtering, or a CDN.
+- **A big enough botnet still wins.** Request floods are bounded per address, so the attacker needs more addresses. Thousands of machines that each behave like a browser are, one by one, indistinguishable from a crowd.
 - **The environment report is client-side.** A bot author who reverse-engineers abhi and forges a clean report can pass. So can someone driving a real, headed browser on residential IPs. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
 - **Headful Chrome driven over CDP without stealth patches,** on a real desktop with a GPU, only trips the CDP probe. It gets the harder puzzle, not a block. The same goes for a real person with DevTools open.
 - **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.
@@ -177,17 +160,18 @@ blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status:
 ## Project layout
 
 ```
-src/server/   guard, risk scoring, bot database, tokens, pages, blocked screen, shield, Redis and Cloudflare stores
+src/server/   guard, risk scoring, bot database, tokens, pages, blocked screen, shield, Node hardening, Redis and Cloudflare stores
 src/client/   checking-screen script, environment checks, worker pool, widget
 src/shared/   scrypt (JS), the WASM ROMix emitter, signal masking
-examples/     demo server, Cloudflare Worker and an example blocked folder
-scripts/      build (bundles the client into src/server/assets.js) and bench
+docs/         guide, configuration, reference, hosting
+examples/     demo server, firewall rules, Cloudflare Worker and an example blocked folder
+scripts/      build (bundles the client into src/server/assets.js), bench and flood test
 test/         node:test suite
 ```
 
 ## Develop
 
-Rebundle the browser code into `src/server/assets.js` (needs [Bun](https://bun.sh)):
+Rebundle the browser code into `src/server/assets.js` after changing `src/client` or `src/shared` (needs [Bun](https://bun.sh)):
 
 ```bash
 bun scripts/build.mjs
@@ -197,6 +181,12 @@ Run the tests:
 
 ```bash
 npm test
+```
+
+Attack it. Everything stays inside a private network namespace on your machine (Linux only, [more](docs/hosting.md#test-it-yourself)):
+
+```bash
+npm run flood
 ```
 
 Serve the demo at http://localhost:8787, with the example blocked folder:

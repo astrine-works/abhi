@@ -1,6 +1,15 @@
 // Tiny IPv4 / IPv6 parsing and CIDR matching. No dependencies.
 
+// One request asks about the same address half a dozen times in a row.
+// Callers must not modify the result.
+let lastInput = null, lastParsed = null;
+
 export function parseIP(input) {
+  if (input !== lastInput) { lastParsed = parse(input); lastInput = input; }
+  return lastParsed;
+}
+
+function parse(input) {
   if (!input || typeof input !== "string") return null;
   let s = input.trim();
   if (s.startsWith("[")) s = s.slice(1, s.indexOf("]"));
