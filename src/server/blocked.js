@@ -186,11 +186,12 @@ export function createBlocked(input, prefix, brand) {
       if (sub === "" || sub === "/") {
         const q = ctx.url.searchParams;
         const id = /^[\w-]{1,24}$/.test(q.get("id") || "") ? q.get("id") : "-";
-        const code = REASONS[q.get("c")] ? q.get("c") : "blocked";
+        const code = Object.hasOwn(REASONS, q.get("c")) ? q.get("c") : "blocked";
         return page(ctx, id, code, nonce);
       }
       await ensure();
-      const name = decodeURIComponent(sub.slice(1));
+      let name = "";
+      try { name = decodeURIComponent(sub.slice(1)); } catch {} // bad %-escape: 404
       const f = name !== "index.html" && files.get(name); // only files we loaded: no traversal possible
       if (!f) return new Response("not found", { status: 404 });
       return new Response(ctx.method === "HEAD" ? null : f.body, {

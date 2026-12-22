@@ -15,7 +15,13 @@ await guard.preload();
 
 const protect = guard.node();
 createServer((req, res) => {
-  protect(req, res, () => {
+  protect(req, res, (err) => {
+    // Fail closed: never serve the page when the guard itself errored.
+    if (err) {
+      console.error(err);
+      res.writeHead(500);
+      return res.end();
+    }
     if (req.url === "/form" && req.method === "POST") {
       let body = "";
       req.on("data", (c) => (body += c));

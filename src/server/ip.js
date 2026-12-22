@@ -108,6 +108,13 @@ export function networkKey(ip, mode) {
   return toString(p, p.v === 4 ? 24 : 48);
 }
 
+// Who to count rate limits and bans against. One IPv6 customer holds at least
+// a /64, so keying on the full address would hand them 2^64 fresh limits.
+export function clientKey(ip) {
+  const p = parseIP(ip);
+  return p ? toString(p, p.v === 4 ? 32 : 64) : ip;
+}
+
 function toString(p, bits) {
   const b = new Uint8Array(p.b);
   const full = bits >> 3;

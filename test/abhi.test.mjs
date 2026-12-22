@@ -4,8 +4,9 @@ import crypto from "node:crypto";
 import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer, request as httpRequest } from "node:http";
 
-import { abhi, classifyUA } from "../src/server/index.js";
+import { abhi, classifyUA, memoryStore } from "../src/server/index.js";
 import { createScrypt, leadingZeroBits, powInput } from "../src/shared/pow.js";
 import { maskSignals } from "../src/shared/mask.js";
 import { createRangeSet, networkKey, parseIP } from "../src/server/ip.js";
@@ -319,6 +320,123 @@ test("assets are served", async () => {
   assert.equal(w.status, 200);
   assert.match(w.headers.get("content-type"), /javascript/);
   assert.equal((await get(g, "/.abhi/widget.js")).status, 200);
+});
+
+async function passCookie(g, ip = IP) {
+  const cfg = await challenge(g, ip);
+  const res = await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode(cleanSignals(cfg), cfg) }, ip);
+  return res.headers.get("set-cookie").split(";")[0];
+}
+
+test("a spoofed X-Forwarded-For can't borrow an allowed address", async () => {
+  const g = mk({ trustProxy: true, ranges: { allow: ["10.9.9.9/32"] } });
+  const via = (xff) => g.fetch(new Request(ORIGIN + "/", { headers: navHeaders({ "x-forwarded-for": xff }) }), { remoteAddress: "127.0.0.1" });
+  assert.notEqual(await via("10.9.9.9, 203.0.113.9"), null, "client-supplied left entry is ignored");
+  assert.equal(await via("203.0.113.9, 10.9.9.9:443"), null, "the proxy's own entry counts, port and all");
+});
+
+test("IPv6 clients are limited per /64", async () => {
+  const g = mk({ rateLimit: { challenges: 2 } });
+  assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:2::1")).status, 403);
+  assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:2::2")).status, 403);
+  assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:2:ffff::3")).status, 429);
+  assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:3::1")).status, 403);
+});
+
+test("a honeypot URL from someone else's page can't ban a visitor", async () => {
+  const g = mk();
+  const attackers = (await (await get(g, "/", navHeaders(), "192.0.2.1")).text()).match(/class="hp" href="([^"]+)"/)[1];
+  await get(g, attackers, navHeaders(), "192.0.2.2");
+  await get(g, "/.abhi/h/anything", navHeaders(), "192.0.2.2");
+  assert.equal((await get(g, "/", navHeaders(), "192.0.2.2")).headers.get("x-abhi"), "challenge");
+});
+
+test("framing from another site doesn't spend the visitor's rate limit", async () => {
+  const g = mk({ rateLimit: { challenges: 1 } });
+  const framed = navHeaders({ "sec-fetch-dest": "iframe", "sec-fetch-site": "cross-site" });
+  for (let i = 0; i < 3; i++) assert.equal((await get(g, "/", framed)).status, 403);
+  assert.equal((await get(g, "/")).headers.get("x-abhi"), "challenge");
+});
+
+test("an expired challenge is renewed only for its own client, at current risk", async () => {
+  const g = mk({ challengeTTL: -1 });
+  const cfg = await challenge(g);
+  const body = { t: cfg.t, n: [], g: "" };
+  assert.equal((await post(g, "/.abhi/verify", body, "198.51.100.7")).status, 403);
+  const same = await post(g, "/.abhi/verify", body);
+  assert.equal(same.status, 410);
+  assert.ok((await same.json()).retry);
+  const risky = await (await post(g, "/.abhi/verify", body, IP, { "accept-language": "" })).json();
+  assert.ok(risky.retry.b > cfg.b, "a worse-looking client gets a harder renewal");
+});
+
+test("hostile verify input is rejected, not thrown", async () => {
+  const g = mk();
+  const cfg = await challenge(g);
+  const sig = { ...cleanSignals(cfg), ua: { toString: 1, valueOf: 1 } };
+  assert.equal((await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode(sig, cfg) })).status, 403);
+  assert.equal((await post(g, "/.abhi/verify", { t: "x".repeat(100_000) })).status, 400);
+  assert.equal((await get(g, "/.abhi/blocked/%")).status, 404);
+  assert.doesNotMatch(await (await get(g, "/.abhi/blocked?c=constructor")).text(), /native code/);
+  assert.throws(() => mk({ pow: { ...easy, bits: [] } }), /pow\.bits/);
+});
+
+test("flooding the memory store can't evict replay or ban records", async () => {
+  const s = memoryStore({ maxKeys: 100 });
+  await s.add("sp:used", 60_000);
+  await s.set("ban:203.0.113.1/32", 1, 60_000);
+  for (let i = 0; i < 1000; i++) await s.incr(`rc:${i}`, 60_000);
+  assert.equal(await s.add("sp:used", 60_000), false);
+  assert.equal(await s.get("ban:203.0.113.1/32"), 1);
+  assert.ok(s.size <= 100);
+});
+
+test("node adapter: odd request targets and Host headers can't dodge the guard", async () => {
+  const g = mk({ blocked: { redirect: "/denied" } });
+  const mw = g.node();
+  const server = createServer((req, res) => mw(req, res, (err) => res.end(err ? "error" : "content")));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const hit = (path, headers = {}) => new Promise((resolve, reject) => {
+    httpRequest({ port: server.address().port, host: "127.0.0.1", path, headers: { "user-agent": "curl/8.0", ...headers } }, (res) => {
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve(res.statusCode === 200 ? body : res.statusCode));
+    }).on("error", reject).end();
+  });
+  try {
+    assert.equal(await hit("/denied"), "content");
+    assert.equal(await hit("//x/denied"), 303, "'//x' is part of the path, not a host");
+    assert.equal(await hit("/", { host: "[" }), 303);
+  } finally {
+    server.close();
+  }
+});
+
+test("api(): verified visitors only, no cross-origin writes, rate limited", async () => {
+  const g = mk();
+  const api = g.api({ limit: 4 });
+  const cookie = await passCookie(g);
+  const call = (headers = { cookie }, method = "POST") =>
+    api.fetch(new Request(ORIGIN + "/api/x", { method, headers: navHeaders({ origin: ORIGIN, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty", ...headers }) }), { ip: IP });
+
+  assert.equal(await call(), null);
+  assert.equal((await call({})).status, 401);
+  assert.equal((await call({ cookie, origin: "https://evil.example", "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await call({ cookie, "user-agent": "python-requests/2.31" })).status, 403, "bots never reach the limit");
+  assert.equal(await call(), null);
+  const limited = await call();
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("retry-after"), "60");
+});
+
+test("api({ captcha: true }) spends one widget token per call", async () => {
+  const g = mk();
+  const api = g.api({ captcha: true });
+  const ch = (await (await post(g, "/.abhi/challenge", {})).json()).challenge;
+  const { token } = await (await post(g, "/.abhi/verify", { t: ch.t, n: solveChallenge(ch), g: encode(cleanSignals(ch), ch) })).json();
+  const call = () => api.fetch(new Request(ORIGIN + "/api/signup", { method: "POST", headers: navHeaders({ origin: ORIGIN, "sec-fetch-site": "same-origin", "x-abhi-token": token }) }), { ip: IP });
+  assert.equal(await call(), null);
+  assert.equal((await call()).status, 403);
 });
 
 test("WASM scrypt matches native scrypt", async () => {

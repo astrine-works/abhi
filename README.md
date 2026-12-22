@@ -56,6 +56,39 @@ export default {
 const { ok } = await guard.validate(req.body["abhi-token"]); // tokens are single use
 ```
 
+## Protecting API endpoints
+
+The global middleware already answers unverified API calls with a JSON `401` (`abhi_required`). `guard.api()` adds limits to a single route:
+
+```js
+app.post("/api/save", guard.api({ limit: 30 }).node(), handler);                 // 30 calls a minute
+app.post("/api/signup", guard.api({ limit: 5, captcha: true }).node(), handler); // one captcha per call
+```
+
+```js
+// Web-standard runtimes
+const refused = await saveLimit.fetch(request, { ip }); // saveLimit = guard.api({ limit: 30 })
+if (refused) return refused;
+```
+
+Each route refuses known bots and banned clients, rate limits per IP (per /64 on IPv6), refuses cross-origin writes, and needs the pass cookie. With `captcha: true` it needs a widget token in the `x-abhi-token` header in place of the cookie:
+
+```js
+const widget = document.querySelector("abhi-widget");
+await fetch("/api/signup", { method: "POST", headers: { "x-abhi-token": widget.token }, body });
+widget.reset(); // tokens are single use
+```
+
+On the page, reload when a pass has expired, so the checking screen can renew it:
+
+```js
+if (res.headers.get("x-abhi") === "challenge") location.reload();
+```
+
+Options: `limit` (60), `windowMs` (60000), `captcha` (false), `name` (rate-limit key; set it if instances sharing a store register routes in a different order).
+
+Webhooks and server-to-server or mobile clients can't run the checking screen. Exclude those paths with `protect` and authenticate them yourself. WebSocket upgrades don't pass through middleware, so check them with `guard.isVerified()`.
+
 ## How it stops bots
 
 Seven layers, cheapest first. A request has to clear all of them.
@@ -146,15 +179,16 @@ blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status:
 | `allowSearchEngines` | `false` | let Googlebot, Bingbot etc. through after forward-confirmed reverse DNS |
 | `ranges` | built-in filter ranges | `{ filter, datacenter, block, allow }` CIDR lists |
 | `networks` | `{ filter: "risky", datacenter: "risky" }` | action per range group |
-| `trustProxy` | `false` | `true`, a hop count, or `"cloudflare"` |
+| `trustProxy` | `false` | `true` (one proxy), a hop count, or `"cloudflare"`. The client IP is counted from the right of `X-Forwarded-For`. Only set it if clients can't reach your server directly. |
 | `protect` | all | `(ctx) => boolean`: which requests to guard |
-| `store` | in-memory | any `{ get, set, add, incr }`. Use Redis or KV when you run several instances. |
+| `store` | in-memory | any `{ get, set, add, incr }`. Use Redis or a Durable Object when you run several instances (Cloudflare Workers always does). Not Workers KV: it has no atomic `add`, so solved challenges could be replayed. |
 | `log` | none | `(event) => void` with `type`, `ip`, `reasons`, `score`, `id` |
 | `blocked` | built-in | see above |
 | `brand` | `true` | show the small "abhi · id" footer |
 
 ## Limits
 
+- **abhi is not network-level DDoS protection.** A flood that fills your uplink or connection table never reaches your code. Put a CDN or your host's DDoS filtering in front.
 - **The environment report is client-side.** A bot author who reverse-engineers abhi and forges a clean report can pass. So can someone driving a real, headed browser on residential IPs. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
 - **Headful Chrome driven over CDP without stealth patches,** on a real desktop with a GPU, only trips the CDP probe. It gets the harder puzzle, not a block. The same goes for a real person with DevTools open.
 - **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.

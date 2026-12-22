@@ -9,14 +9,17 @@
 //   // Node / Express / Connect:
 //   app.use(guard.node());
 //
+//   // Extra limits for one API route:
+//   app.post("/api/signup", guard.api({ limit: 5, captcha: true }).node(), handler);
+//
 // See README.md for the full option list.
 
 import { FILTER_NETWORKS, VERIFY_DOMAINS } from "./bots.js";
 import { CLIENT_JS, WORKER_JS, WIDGET_JS, ASSET_VERSION } from "./assets.js";
 import {
-  b64u, constantTimeEqual, importHmacKey, loadScrypt, open, randomBytes, randomInt, scrypt, seal, sha256, unb64u,
+  b64u, constantTimeEqual, hmac, importHmacKey, loadScrypt, open, randomBytes, randomInt, scrypt, seal, sha256, unb64u,
 } from "./crypto.js";
-import { createRangeSet, isPrivateIP, networkKey, parseIP } from "./ip.js";
+import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./ip.js";
 import { renderChallenge } from "./page.js";
 import { createBlocked } from "./blocked.js";
 import { requestRisk, signalRisk } from "./risk.js";
@@ -29,6 +32,8 @@ export { classifyUA, UA_SIGNATURES, FILTER_NETWORKS } from "./bots.js";
 export { parseUA } from "./risk.js";
 
 const BOT_CATEGORIES = ["filter", "scanner", "ai", "seo", "search", "preview", "tool", "headless", "generic"];
+const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const tierFor = (score) => (score >= 40 ? 2 : score >= 20 ? 1 : 0);
 
 const DEFAULTS = {
   prefix: "/.abhi",
@@ -74,6 +79,12 @@ export function abhi(options = {}) {
   const log = typeof cfg.log === "function" ? cfg.log : null;
   const rcfg = { bots: cfg.bots, networks: cfg.networks, ranges };
   const blocked = createBlocked(cfg.blocked, prefix, cfg.brand);
+  let apiRoutes = 0;
+  let warnedNoIP = false;
+
+  const banned = async (ctx) => !!ctx.client && !!(await store.get(`ban:${ctx.client}`));
+  const overLimit = async (ctx, bucket, limit, windowMs = cfg.rateLimit.windowMs) =>
+    !!ctx.client && (await store.incr(`${bucket}:${ctx.client}`, windowMs)) > limit;
 
   const emit = (type, ctx, extra) => {
     if (!log) return;
@@ -91,7 +102,7 @@ export function abhi(options = {}) {
     if (blocked.exemptPath && path === blocked.exemptPath) return null;
     if (cfg.protect && !(await cfg.protect(ctx))) return null;
 
-    if (ctx.ip && (await store.get(`ban:${ctx.ip}`))) {
+    if (await banned(ctx)) {
       const id = b64u(randomBytes(6));
       emit("block", ctx, { reasons: ["banned"], id });
       return deny(ctx, "banned", id);
@@ -118,25 +129,29 @@ export function abhi(options = {}) {
     }
 
     // Already verified?
-    const tok = readCookie(ctx.headers.get("cookie"), cfg.cookie);
-    if (tok && (await checkToken(key, tok, ctx))) return null;
+    if (await hasPass(key, ctx)) return null;
 
     if (!ctx.navigation) {
       emit("challenge", ctx, { reasons: ["non-navigation"], score: risk.score });
       return json(401, { error: "abhi_required", challenge: `${prefix}` }, { "x-abhi": "challenge" });
     }
-    if (ctx.ip && (await store.incr(`rc:${ctx.ip}`, cfg.rateLimit.windowMs)) > cfg.rateLimit.challenges) {
+    // The checking page refuses to be framed, so another site framing it can
+    // only be burning this visitor's rate limit.
+    if (/^i?frame$/.test(ctx.headers.get("sec-fetch-dest")) && ctx.headers.get("sec-fetch-site") === "cross-site") {
+      return new Response(null, { status: 403 });
+    }
+    if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) {
       emit("block", ctx, { reasons: ["rate-limit:challenge"] });
       return tooMany();
     }
 
-    const tier = risk.score >= 40 ? 2 : risk.score >= 20 ? 1 : 0;
+    const tier = tierFor(risk.score);
     const ch = await issueChallenge(key, ctx, tier, risk.score, 0, "gate");
     emit("challenge", ctx, { reasons: risk.reasons, score: risk.score, tier });
     const nonce = b64u(randomBytes(16));
     const html = renderChallenge({
       config: ch.client, prefix, nonce, version: ASSET_VERSION, title: cfg.title, brand: cfg.brand,
-      trap: `${prefix}/h/${b64u(randomBytes(6))}`, id: ch.id, host: ctx.url.host,
+      trap: `${prefix}/h/${await trapId(key, ctx)}`, id: ch.id, host: ctx.url.host,
     });
     return new Response(ctx.method === "HEAD" ? null : html, {
       status: cfg.status,
@@ -146,16 +161,20 @@ export function abhi(options = {}) {
 
   // ------------------------------------------------------------ endpoints
   async function endpoint(ctx, key, sub) {
-    if (sub === "/w.js" && ctx.method === "GET") return asset(WORKER_JS);
-    if (sub === "/c.js" && ctx.method === "GET") return asset(CLIENT_JS);
-    if (sub === "/widget.js" && ctx.method === "GET") return asset(WIDGET_JS);
+    if (sub === "/w.js" && ctx.method === "GET") return asset(WORKER_JS, ctx);
+    if (sub === "/c.js" && ctx.method === "GET") return asset(CLIENT_JS, ctx);
+    if (sub === "/widget.js" && ctx.method === "GET") return asset(WIDGET_JS, ctx);
     if ((sub === "/blocked" || sub.startsWith("/blocked/")) && (ctx.method === "GET" || ctx.method === "HEAD")) {
       return blocked.serve(ctx, sub.slice("/blocked".length), b64u(randomBytes(16)));
     }
     if (sub.startsWith("/h/")) {
       // Honeypot: only reachable by following an invisible, nofollow link.
-      if (ctx.ip && !isPrivateIP(ctx.ip)) await store.set(`ban:${ctx.ip}`, 1, cfg.banMs);
-      emit("ban", ctx, { reasons: ["honeypot"] });
+      // The path is signed per client, so another site can't get its visitors
+      // banned by pointing an <img> or a redirect at it.
+      if (ctx.client && !isPrivateIP(ctx.ip) && constantTimeEqual(sub.slice(3), await trapId(key, ctx))) {
+        await store.set(`ban:${ctx.client}`, 1, cfg.banMs);
+        emit("ban", ctx, { reasons: ["honeypot"] });
+      }
       return new Response("not found", { status: 404, headers: { "content-type": "text/plain", "x-robots-tag": "noindex" } });
     }
     if (sub === "/challenge" && ctx.method === "POST") return widgetChallenge(ctx, key);
@@ -165,20 +184,19 @@ export function abhi(options = {}) {
 
   async function widgetChallenge(ctx, key) {
     if (!sameOrigin(ctx)) return json(403, { ok: false, r: "cross-origin" });
-    if (ctx.ip && (await store.get(`ban:${ctx.ip}`))) return json(403, { ok: false, r: "banned" });
+    if (await banned(ctx)) return json(403, { ok: false, r: "banned" });
     const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "block" || risk.verdict === "verify") return json(403, { ok: false, r: "blocked" });
-    if (ctx.ip && (await store.incr(`rc:${ctx.ip}`, cfg.rateLimit.windowMs)) > cfg.rateLimit.challenges) return tooMany();
-    const tier = risk.score >= 40 ? 2 : risk.score >= 20 ? 1 : 0;
-    const ch = await issueChallenge(key, ctx, tier, risk.score, 0, "widget");
+    if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
+    const ch = await issueChallenge(key, ctx, tierFor(risk.score), risk.score, 0, "widget");
     return json(200, { ok: true, challenge: ch.client }, { "cache-control": "no-store" });
   }
 
   async function verify(ctx, key) {
     const t0 = Date.now();
     if (!sameOrigin(ctx)) return json(403, { ok: false, r: "cross-origin" });
-    if (ctx.ip && (await store.incr(`rv:${ctx.ip}`, cfg.rateLimit.windowMs)) > cfg.rateLimit.verifies) return tooMany();
-    if (ctx.ip && (await store.get(`ban:${ctx.ip}`))) return json(403, { ok: false, r: "banned", to: blocked.url(b64u(randomBytes(6)), "ban") });
+    if (await overLimit(ctx, "rv", cfg.rateLimit.verifies)) return tooMany();
+    if (await banned(ctx)) return json(403, { ok: false, r: "banned", to: blocked.url(b64u(randomBytes(6)), "ban") });
 
     let body;
     try {
@@ -189,13 +207,19 @@ export function abhi(options = {}) {
     }
     const ch = await open(key, "chl", body && body.t);
     if (!ch) return fail(ctx, 400, "bad-challenge");
-    if (ch.e < t0) return json(410, { ok: false, r: "expired", retry: await reissue(key, ctx, ch) });
     if (!(await bindingMatches(ch.nk, ch.uh, ctx))) return fail(ctx, 403, "binding");
+    if (ch.e < t0) return renew(ctx, key, ch);
     if (!(await store.add(`sp:${ch.id}`, Math.max(1000, ch.e - t0 + 1000)))) return fail(ctx, 409, "replay");
 
     // Environment report.
     const sig = decodeSignals(body.g, unb64u(ch.s));
-    const srisk = signalRisk(sig, ctx, ch);
+    let srisk;
+    try {
+      srisk = signalRisk(sig, ctx, ch);
+    } catch {
+      // The report is attacker-authored: wrong-typed fields must not be a 500.
+      return fail(ctx, 403, "blocked", ["sig:malformed"], true, undefined, "env");
+    }
     if (srisk.block) return fail(ctx, 403, "blocked", srisk.reasons, true, undefined, "env");
 
     // Proof of work. Cheap structural checks first, then one scrypt per
@@ -217,7 +241,7 @@ export function abhi(options = {}) {
     const reasons = [...srisk.reasons];
     let score = ch.sr + srisk.score;
     if (rate > (48_000 * 1024) / (ch.n * ch.r)) { score += 25; reasons.push("pow:too-fast"); }
-    const strikes = ctx.ip ? (await store.get(`st:${ctx.ip}`)) || 0 : 0;
+    const strikes = ctx.client ? (await store.get(`st:${ctx.client}`)) || 0 : 0;
     score += strikes * 10;
 
     if (score >= cfg.thresholds.block) return fail(ctx, 403, "blocked", reasons, true, score, "env");
@@ -236,26 +260,35 @@ export function abhi(options = {}) {
     }
     const token = await issueToken(key, ctx, ch.tier, ttl);
     return json(200, { ok: true }, {
-      "set-cookie": `${cfg.cookie}=${token}; Path=/; Max-Age=${ttl}; HttpOnly; SameSite=Lax${ctx.url.protocol === "https:" ? "; Secure" : ""}`,
+      "set-cookie": `${cfg.cookie}=${token}; Path=/; Max-Age=${ttl}; HttpOnly; SameSite=Lax${ctx.https ? "; Secure" : ""}`,
     });
   }
 
   async function fail(ctx, status, r, reasons = [], strike = false, score, code) {
     const id = b64u(randomBytes(6));
     emit("fail", ctx, { reasons: [r, ...reasons], score, id });
-    if (strike && ctx.ip) {
-      const s = await store.incr(`st:${ctx.ip}`, cfg.banMs);
+    if (strike && ctx.client) {
+      const s = await store.incr(`st:${ctx.client}`, cfg.banMs);
       if (s >= cfg.strikes && !isPrivateIP(ctx.ip)) {
-        await store.set(`ban:${ctx.ip}`, 1, cfg.banMs);
+        await store.set(`ban:${ctx.client}`, 1, cfg.banMs);
         emit("ban", ctx, { reasons: ["strikes"] });
       }
     }
     return json(status, code ? { ok: false, r, to: blocked.url(id, code) } : { ok: false, r });
   }
 
-  async function reissue(key, ctx, ch) {
-    const fresh = await issueChallenge(key, ctx, ch.tier, ch.sr, ch.su, ch.k);
-    return fresh.client;
+  // A stale challenge earns a fresh look, not a free renewal of its old score.
+  async function renew(ctx, key, ch) {
+    const risk = requestRisk(ctx, rcfg);
+    if (risk.verdict === "block" || risk.verdict === "verify") return fail(ctx, 403, "blocked", risk.reasons);
+    if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
+    const score = Math.max(ch.sr, risk.score);
+    const next = await issueChallenge(key, ctx, Math.max(ch.tier, tierFor(score)), score, ch.su, ch.k);
+    return json(410, { ok: false, r: "expired", retry: next.client });
+  }
+
+  async function trapId(key, ctx) {
+    return b64u((await hmac(key, `trap.${ctx.client}`)).subarray(0, 9));
   }
 
   // ----------------------------------------------------------- challenges
@@ -277,6 +310,11 @@ export function abhi(options = {}) {
   // ---------------------------------------------------------------- tokens
   async function issueToken(key, ctx, tier, ttl) {
     return seal(key, "tok", { v: 1, exp: Date.now() + ttl * 1000, nk: await bindHash(ctx), uh: await uaHash(ctx), tier });
+  }
+
+  async function hasPass(key, ctx) {
+    const tok = readCookie(ctx.headers.get("cookie"), cfg.cookie);
+    return !!tok && checkToken(key, tok, ctx);
   }
 
   async function checkToken(key, str, ctx) {
@@ -344,30 +382,80 @@ export function abhi(options = {}) {
     return true;
   }
 
+  // ------------------------------------------------------------ API routes
+  async function checkAPI(ctx, { bucket, limit, windowMs, captcha }) {
+    const key = await keyP;
+    const refuse = (status, error, headers) => {
+      emit("block", ctx, { reasons: [`api:${error}`] });
+      return json(status, { error: `abhi_${error}` }, headers);
+    };
+    if (await banned(ctx)) return refuse(403, "blocked");
+    const risk = requestRisk(ctx, rcfg);
+    if (risk.verdict === "allow") return null;
+    if (risk.verdict === "block") return refuse(403, "blocked");
+    if (await overLimit(ctx, bucket, limit, windowMs)) {
+      return refuse(429, "rate_limited", { "retry-after": String(Math.ceil(windowMs / 1000)) });
+    }
+    if (!SAFE_METHODS.has(ctx.method) && !sameOrigin(ctx)) return refuse(403, "cross_origin");
+    if (captcha) {
+      const { ok } = await guard.validate(ctx.headers.get("x-abhi-token"));
+      return ok ? null : refuse(403, "captcha_required");
+    }
+    return (await hasPass(key, ctx)) ? null : refuse(401, "required", { "x-abhi": "challenge" });
+  }
+
   // ------------------------------------------------------------- adapters
+  async function readCapped(request, max) {
+    if (+request.headers.get("content-length") > max) throw new Error("too large");
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of request.body || []) {
+      size += chunk.length;
+      if (size > max) throw new Error("too large"); // leaving the loop cancels the stream
+      chunks.push(chunk);
+    }
+    return new Blob(chunks).text();
+  }
+
   function fromRequest(request, info = {}) {
     const url = new URL(request.url);
     const headers = request.headers;
     const ip = info.ip || clientIP(headers, info.remoteAddress, cfg.trustProxy);
     return makeCtx({
       method: request.method, url, headers, ip,
-      readBody: async (max) => {
-        const text = await request.text();
-        if (text.length > max) throw new Error("too large");
-        return text;
-      },
+      readBody: (max) => readCapped(request, max),
     });
   }
 
   function makeCtx(base) {
     const h = base.headers;
     const proto = cfg.trustProxy ? (h.get("x-forwarded-proto") || "").split(",")[0].trim() : "";
-    const secure = base.url.protocol === "https:" || proto === "https" || /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(base.url.hostname) || base.url.hostname.endsWith(".localhost");
+    const https = base.url.protocol === "https:" || proto === "https";
+    const secure = https || /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(base.url.hostname) || base.url.hostname.endsWith(".localhost");
     const dest = h.get("sec-fetch-dest");
     const accept = h.get("accept") || "";
     const navigation = (base.method === "GET" || base.method === "HEAD") &&
       (dest ? dest === "document" || dest === "iframe" || dest === "frame" : !accept || /text\/html|\*\/\*/.test(accept));
-    return { ...base, secure, navigation };
+    if (!base.ip && !warnedNoIP) {
+      warnedNoIP = true;
+      console.warn("[abhi] no client IP: rate limits, bans and IP binding are off. Pass { ip } to guard.fetch().");
+    }
+    return { ...base, client: base.ip && clientKey(base.ip), https, secure, navigation };
+  }
+
+  function middleware(check) {
+    return async (req, res, next) => {
+      try {
+        const response = await check(fromNode(req));
+        if (response) return await sendNode(res, response);
+      } catch (err) {
+        if (next) return next(err);
+        res.statusCode = 500;
+        return res.end();
+      }
+      // Outside the try: a throwing handler must not run next() a second time.
+      if (next) return next();
+    };
   }
 
   const guard = {
@@ -382,15 +470,22 @@ export function abhi(options = {}) {
     },
     /** Node / Express / Connect middleware. */
     node() {
-      return async (req, res, next) => {
-        try {
-          const response = await handle(fromNode(req));
-          if (!response) return next ? next() : undefined;
-          await sendNode(res, response);
-        } catch (err) {
-          if (next) next(err);
-          else { res.statusCode = 500; res.end(); }
-        }
+      return middleware(handle);
+    },
+    /**
+     * Extra protection for one API route: needs a verified visitor, refuses
+     * cross-origin writes and rate limits each client. With `captcha: true` it
+     * needs a fresh widget token in the `x-abhi-token` header instead of the
+     * pass cookie. `name` keys the rate limit; set it if instances that share
+     * a store don't create their routes in the same order.
+     */
+    api({ limit = 60, windowMs = 60_000, captcha = false, name } = {}) {
+      if (!(limit >= 1 && windowMs >= 1)) throw new Error("abhi: api limit and windowMs must be positive");
+      const rule = { bucket: `api:${name ?? apiRoutes++}`, limit, windowMs, captcha };
+      return {
+        /** Resolves to a Response refusing the request, or null to let it through. */
+        fetch: (request, info) => checkAPI(fromRequest(request, info), rule),
+        node: () => middleware((ctx) => checkAPI(ctx, rule)),
       };
     },
     /** Validate a one-time widget token (from <abhi-widget>) on form submission. */
@@ -405,8 +500,7 @@ export function abhi(options = {}) {
     async isVerified(request, info) {
       const key = await keyP;
       const ctx = fromRequest(request, info);
-      const tok = readCookie(ctx.headers.get("cookie"), cfg.cookie);
-      return !!tok && checkToken(key, tok, ctx);
+      return !(await banned(ctx)) && hasPass(key, ctx);
     },
   };
 
@@ -418,13 +512,20 @@ export function abhi(options = {}) {
     }
     const tls = !!(req.socket && req.socket.encrypted);
     const host = headers.get("host") || "localhost";
-    const url = new URL(req.originalUrl || req.url || "/", `${tls ? "https" : "http"}://${host}`);
+    // Concatenate, don't resolve: "//x/api" must stay a path (not become host
+    // "x"), and a junk Host header must not throw.
+    const target = (req.originalUrl || req.url || "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
+    const url = new URL(`${tls ? "https" : "http"}://localhost${target.startsWith("/") ? "" : "/"}${target}`);
+    url.host = host;
     const ip = clientIP(headers, req.socket && req.socket.remoteAddress, cfg.trustProxy);
     return makeCtx({
       method: req.method, url, headers, ip,
       readBody: (max) => new Promise((resolve, reject) => {
         if (typeof req.body === "string") return resolve(req.body);
-        if (req.body && typeof req.body === "object" && !(req.body instanceof Uint8Array)) return resolve(JSON.stringify(req.body));
+        if (req.body instanceof Uint8Array) return resolve(Buffer.from(req.body).toString("utf8"));
+        if (req.body && typeof req.body === "object") return resolve(JSON.stringify(req.body));
+        // Something upstream already drained the stream: "end" will never fire.
+        if (req.readableEnded) return reject(new Error("body already read"));
         let size = 0;
         const chunks = [];
         req.on("data", (c) => {
@@ -447,7 +548,8 @@ function validate(cfg) {
   if (!(N >= 16 && (N & (N - 1)) === 0)) throw new Error("abhi: pow.N must be a power of two >= 16");
   if (!(r >= 1 && r <= 16)) throw new Error("abhi: pow.r must be 1..16");
   if (!(count >= 1 && count <= 64)) throw new Error("abhi: pow.count must be 1..64");
-  if (!Array.isArray(bits) || !bits.every((b) => b >= 0 && b <= 24)) throw new Error("abhi: pow.bits must be an array of 0..24");
+  // An empty list would compare every hash against `undefined` and accept any nonce.
+  if (!Array.isArray(bits) || !bits.length || !bits.every((b) => b >= 0 && b <= 24)) throw new Error("abhi: pow.bits must be a non-empty array of 0..24");
   if (cfg.secret !== undefined && String(cfg.secret).length < 16) throw new Error("abhi: secret must be at least 16 characters");
 }
 
@@ -469,17 +571,19 @@ function buildRanges(user = {}) {
 
 function clientIP(headers, remote, trust) {
   if (trust) {
-    if (trust === "cloudflare") return headers.get("cf-connecting-ip") || strip(remote);
-    const xff = (headers.get("x-forwarded-for") || "").split(",").map((s) => s.trim()).filter(Boolean);
-    if (xff.length) {
-      // trust: true -> left-most; trust: n -> n hops from the right.
-      const i = typeof trust === "number" ? Math.max(0, xff.length - trust) : 0;
-      return xff[i];
-    }
-    const real = headers.get("x-real-ip");
-    if (real) return real;
+    const claimed = forwardedIP(headers, trust);
+    if (parseIP(claimed)) return strip(claimed);
   }
   return strip(remote);
+}
+
+function forwardedIP(headers, trust) {
+  if (trust === "cloudflare") return headers.get("cf-connecting-ip");
+  const xff = (headers.get("x-forwarded-for") || "").split(",").map((s) => s.trim()).filter(Boolean);
+  // Count from the right: only what our own proxies appended is real, anything
+  // further left is whatever the client chose to send. `true` means one proxy.
+  const ip = xff.length ? xff[xff.length - (trust === true ? 1 : trust)] : headers.get("x-real-ip");
+  return ip && ip.replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, "$1");
 }
 
 function strip(ip) {
@@ -508,12 +612,15 @@ function tooMany() {
   return json(429, { ok: false, r: "rate-limited" }, { "retry-after": "60" });
 }
 
-function asset(code) {
+function asset(code, ctx) {
+  // Only versioned URLs are immutable. The bare /widget.js that sites embed
+  // has to pick up fixes after an upgrade.
+  const versioned = ctx.url.searchParams.get("v") === ASSET_VERSION;
   return new Response(code, {
     status: 200,
     headers: {
       "content-type": "text/javascript; charset=utf-8",
-      "cache-control": "public, max-age=31536000, immutable",
+      "cache-control": versioned ? "public, max-age=31536000, immutable" : "public, max-age=300",
       "x-content-type-options": "nosniff",
       "content-security-policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'",
     },

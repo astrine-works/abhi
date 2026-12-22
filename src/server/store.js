@@ -11,19 +11,27 @@
 export function memoryStore({ maxKeys = 200_000, sweepMs = 30_000 } = {}) {
   const m = new Map();
   const live = (e, now) => e && e.exp > now;
+  // Losing these re-opens replay or lifts a ban, so a flood evicts them last.
+  const KEEP = /^(?:sp|wt|ban):/;
 
-  const sweep = () => {
-    const now = Date.now();
+  // Swept on write, not on a timer: Workers forbid timers at module scope,
+  // which is where guards get built.
+  let swept = 0;
+  const sweep = (now) => {
+    swept = now;
     for (const [k, e] of m) if (e.exp <= now) m.delete(k);
   };
-  const timer = setInterval(sweep, sweepMs);
-  if (timer && typeof timer.unref === "function") timer.unref();
 
   const room = () => {
+    const now = Date.now();
+    if (m.size >= maxKeys || now - swept >= sweepMs) sweep(now);
     if (m.size < maxKeys) return;
-    sweep();
     // Still full: evict the oldest insertions (Map keeps insertion order).
     let drop = m.size - maxKeys + Math.ceil(maxKeys / 20);
+    for (const k of m.keys()) {
+      if (drop <= 0) return;
+      if (!KEEP.test(k)) { m.delete(k); drop--; }
+    }
     for (const k of m.keys()) {
       if (drop-- <= 0) break;
       m.delete(k);
@@ -59,7 +67,6 @@ export function memoryStore({ maxKeys = 200_000, sweepMs = 30_000 } = {}) {
       return 1;
     },
     close() {
-      clearInterval(timer);
       m.clear();
     },
     get size() {
