@@ -1,6 +1,6 @@
 // abhi on Cloudflare Workers.
 //
-//   import { cloudflare, AbhiStore } from "abhi/cloudflare";
+//   import { cloudflare, AbhiStore } from "@astrine-works/abhi/cloudflare";
 //   export { AbhiStore };
 //   const abhiFor = cloudflare({ shield: true });
 //

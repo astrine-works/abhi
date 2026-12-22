@@ -1,5 +1,5 @@
 {
-  "name": "abhi",
+  "name": "@astrine-works/abhi",
   "version": "0.3.0",
   "description": "Memory-hard proof-of-work bot protection: an invisible checking screen and a form captcha that block crawlers, web-filter classifiers, headless browsers and scrapers.",
   "type": "module",
@@ -11,6 +11,7 @@
     "./pow": "./src/shared/pow.js"
   },
   "files": ["src", "README.md", "LICENSE"],
+  "publishConfig": { "access": "public" },
   "scripts": {
     "build": "bun scripts/build.mjs",
     "test": "node --test test/*.test.mjs",

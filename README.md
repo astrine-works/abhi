@@ -15,12 +15,12 @@
 ## Quick start
 
 ```bash
-npm install github:x8rr/abhi
+npm install @astrine-works/abhi
 ```
 
 ```js
 import express from "express";
-import { abhi } from "abhi";
+import { abhi } from "@astrine-works/abhi";
 
 const app = express();
 const guard = abhi({ secret: process.env.ABHI_SECRET }); // >= 16 chars, same on every instance
@@ -160,7 +160,7 @@ blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status:
 | `shield` | off | `true`, or `{ attackAt: 600, attackMs: 300000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100 }`. Counted per instance. |
 | `limiter` | none | `(clientKey) => boolean`, run before anything else; `false` answers `429` |
 | `rateLimit` | `{ windowMs: 60000, challenges: 40, verifies: 30 }` | per-client limits on checks and answers |
-| `store` | in-memory | any `{ get, set, add, incr }`. Share one across instances: `abhi/redis`, or the Durable Object in `abhi/cloudflare`. Not Workers KV: it has no atomic `add`, so solved challenges could be replayed. |
+| `store` | in-memory | any `{ get, set, add, incr }`. Share one across instances: `@astrine-works/abhi/redis`, or the Durable Object in `@astrine-works/abhi/cloudflare`. Not Workers KV: it has no atomic `add`, so solved challenges could be replayed. |
 | `log` | none | `(event) => void` with `type`, `ip`, `reasons`, `score`, `id` |
 | `blocked` | built-in | see above |
 | `brand` | `true` | show the small "abhi · id" footer |

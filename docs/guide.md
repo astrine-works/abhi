@@ -25,14 +25,14 @@ Then pick where your site runs.
 Install it:
 
 ```
-npm install github:x8rr/abhi
+npm install @astrine-works/abhi
 ```
 
 Add it above your own routes:
 
 ```js
 import express from "express";
-import { abhi } from "abhi";
+import { abhi } from "@astrine-works/abhi";
 
 const app = express();
 const guard = abhi({ secret: process.env.ABHI_SECRET, shield: true });
@@ -182,7 +182,7 @@ abhi remembers bans, limits and used puzzles in memory. With several servers, ea
 - **Anything else:** use Redis or Valkey, and give every server the same secret.
 
 ```js
-import { redisStore } from "abhi/redis";
+import { redisStore } from "@astrine-works/abhi/redis";
 
 const store = redisStore((...args) => client.sendCommand(args)); // node-redis
 abhi({ secret, store });

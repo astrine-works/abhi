@@ -1,8 +1,8 @@
 // abhi in front of your site as a Cloudflare Worker.
-// Copy this folder, `npm install github:x8rr/abhi`, then:
+// Copy this folder, `npm install @astrine-works/abhi`, then:
 //   npx wrangler secret put ABHI_SECRET
 //   npx wrangler deploy
-import { cloudflare, AbhiStore } from "abhi/cloudflare";
+import { cloudflare, AbhiStore } from "@astrine-works/abhi/cloudflare";
 
 export { AbhiStore };
 const abhiFor = cloudflare({ shield: true });
