@@ -1,11 +1,13 @@
 {
   "name": "abhi",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Memory-hard proof-of-work bot protection: an invisible checking screen and a form captcha that block crawlers, web-filter classifiers, headless browsers and scrapers.",
   "type": "module",
   "main": "./src/server/index.js",
   "exports": {
     ".": "./src/server/index.js",
+    "./cloudflare": "./src/server/cloudflare.js",
+    "./redis": "./src/server/redis.js",
     "./pow": "./src/shared/pow.js"
   },
   "files": ["src", "README.md", "LICENSE"],

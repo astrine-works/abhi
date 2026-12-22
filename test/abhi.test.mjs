@@ -406,6 +406,7 @@ test("node adapter: odd request targets and Host headers can't dodge the guard",
   try {
     assert.equal(await hit("/denied"), "content");
     assert.equal(await hit("//x/denied"), 303, "'//x' is part of the path, not a host");
+    assert.equal(await hit("/private/../denied"), 303, "dot segments never earn an exemption");
     assert.equal(await hit("/", { host: "[" }), 303);
   } finally {
     server.close();
@@ -437,6 +438,55 @@ test("api({ captcha: true }) spends one widget token per call", async () => {
   const call = () => api.fetch(new Request(ORIGIN + "/api/signup", { method: "POST", headers: navHeaders({ origin: ORIGIN, "sec-fetch-site": "same-origin", "x-abhi-token": token }) }), { ip: IP });
   assert.equal(await call(), null);
   assert.equal((await call()).status, 403);
+});
+
+test("one pass can't buy unlimited requests", async () => {
+  const g = mk({ passLimit: 2 });
+  const cookie = await passCookie(g);
+  const hit = () => get(g, "/page", navHeaders({ cookie }));
+  assert.equal(await hit(), null);
+  assert.equal(await hit(), null);
+  assert.equal((await hit()).status, 429);
+});
+
+test("a custom limiter drops a client before anything else", async () => {
+  const seen = [];
+  const g = mk({ limiter: (key) => (seen.push(key), false) });
+  assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:2::9")).status, 429);
+  assert.equal((await get(g, "/.abhi/w.js")).status, 429);
+  assert.equal(seen[0], "2001:db8:1:2:0:0:0:0/64");
+});
+
+test("shield: a spike turns on attack mode, which later wears off", async () => {
+  const events = [];
+  const g = mk({ shield: { attackAt: 2, attackMs: 50, extraBits: 2, attackPassTTL: 60 }, log: (e) => events.push(e.type) });
+  assert.equal((await challenge(g, "198.51.100.1")).b, easy.bits[0]);
+  assert.equal((await challenge(g, "198.51.100.2")).b, easy.bits[0]);
+  const hard = await challenge(g, "198.51.100.3");
+  assert.equal(hard.b, easy.bits[0] + 2);
+  assert.ok(events.includes("attack"));
+  const res = await post(g, "/.abhi/verify", { t: hard.t, n: solveChallenge(hard), g: encode(cleanSignals(hard), hard) }, "198.51.100.3");
+  assert.match(res.headers.get("set-cookie"), /Max-Age=60;/);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal((await challenge(g, "198.51.100.4")).b, easy.bits[0]);
+});
+
+test("shield: excess new visitors are turned away, verified ones aren't", async (t) => {
+  const g = mk({ shield: { maxNewPerSecond: 1 } });
+  const cookie = await passCookie(g);
+  t.mock.method(Date, "now", () => 2_000_000_000_000);
+  await challenge(g, "198.51.100.1");
+  const shed = await get(g, "/", navHeaders(), "198.51.100.2");
+  assert.equal(shed.status, 503);
+  assert.equal(shed.headers.get("refresh"), shed.headers.get("retry-after"));
+  assert.equal((await post(g, "/.abhi/challenge", {}, "198.51.100.3")).status, 503);
+});
+
+test("api() created per request still shares one limit", async () => {
+  const g = mk();
+  const call = () => g.api({ limit: 1 }).fetch(new Request(ORIGIN + "/api/x", { headers: navHeaders() }), { ip: IP });
+  assert.equal((await call()).status, 401);
+  assert.equal((await call()).status, 429);
 });
 
 test("WASM scrypt matches native scrypt", async () => {

@@ -12,6 +12,11 @@
 //   // Extra limits for one API route:
 //   app.post("/api/signup", guard.api({ limit: 5, captcha: true }).node(), handler);
 //
+//   // Flood protection:
+//   abhi({ secret, shield: true });
+//
+//   // Cloudflare Workers with shared state: see ./cloudflare.js
+//
 // See README.md for the full option list.
 
 import { FILTER_NETWORKS, VERIFY_DOMAINS } from "./bots.js";
@@ -22,6 +27,7 @@ import {
 import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./ip.js";
 import { renderChallenge } from "./page.js";
 import { createBlocked } from "./blocked.js";
+import { createShield } from "./shield.js";
 import { requestRisk, signalRisk } from "./risk.js";
 import { memoryStore } from "./store.js";
 import { leadingZeroBits, powInput } from "../shared/pow.js";
@@ -47,6 +53,7 @@ const DEFAULTS = {
   trustProxy: false,
   status: 403,
   rateLimit: { windowMs: 60_000, challenges: 40, verifies: 30 },
+  passLimit: 1200, // requests per minute per pass
   strikes: 4,
   banMs: 3600_000,
   title: "One moment…",
@@ -79,12 +86,20 @@ export function abhi(options = {}) {
   const log = typeof cfg.log === "function" ? cfg.log : null;
   const rcfg = { bots: cfg.bots, networks: cfg.networks, ranges };
   const blocked = createBlocked(cfg.blocked, prefix, cfg.brand);
-  let apiRoutes = 0;
+  const shield = createShield(cfg.shield, store);
   let warnedNoIP = false;
 
   const banned = async (ctx) => !!ctx.client && !!(await store.get(`ban:${ctx.client}`));
   const overLimit = async (ctx, bucket, limit, windowMs = cfg.rateLimit.windowMs) =>
     !!ctx.client && (await store.incr(`${bucket}:${ctx.client}`, windowMs)) > limit;
+
+  // Count a visitor without a pass towards the site-wide shield.
+  async function shedding(ctx) {
+    if (!shield) return false;
+    const { shed, started } = await shield.arrive();
+    if (started) emit("attack", ctx, { reasons: ["shield:attack-mode"] });
+    return shed;
+  }
 
   const emit = (type, ctx, extra) => {
     if (!log) return;
@@ -98,9 +113,18 @@ export function abhi(options = {}) {
     const key = await keyP;
     const path = ctx.url.pathname;
 
+    // First, so that a flood from one client costs as little as possible.
+    if (cfg.limiter && ctx.client && !(await cfg.limiter(ctx.client))) {
+      emit("block", ctx, { reasons: ["rate-limit:limiter"] });
+      return tooMany();
+    }
     if (path === prefix || path.startsWith(prefix + "/")) return endpoint(ctx, key, path.slice(prefix.length));
-    if (blocked.exemptPath && path === blocked.exemptPath) return null;
-    if (cfg.protect && !(await cfg.protect(ctx))) return null;
+    // A path the URL parser rewrote ("/admin/../open") routes differently in the
+    // app than it reads here, so it never qualifies for an exemption.
+    if (!ctx.rewritten) {
+      if (blocked.exemptPath && path === blocked.exemptPath) return null;
+      if (cfg.protect && !(await cfg.protect(ctx))) return null;
+    }
 
     if (await banned(ctx)) {
       const id = b64u(randomBytes(6));
@@ -129,7 +153,15 @@ export function abhi(options = {}) {
     }
 
     // Already verified?
-    if (await hasPass(key, ctx)) return null;
+    const pass = await passId(key, ctx);
+    if (pass) {
+      // One solved puzzle must not buy unlimited requests.
+      if (cfg.passLimit && (await store.incr(`pb:${pass}`, 60_000)) > cfg.passLimit) {
+        emit("block", ctx, { reasons: ["rate-limit:pass"] });
+        return tooMany();
+      }
+      return null;
+    }
 
     if (!ctx.navigation) {
       emit("challenge", ctx, { reasons: ["non-navigation"], score: risk.score });
@@ -144,6 +176,7 @@ export function abhi(options = {}) {
       emit("block", ctx, { reasons: ["rate-limit:challenge"] });
       return tooMany();
     }
+    if (await shedding(ctx)) return busy(ctx);
 
     const tier = tierFor(risk.score);
     const ch = await issueChallenge(key, ctx, tier, risk.score, 0, "gate");
@@ -188,6 +221,7 @@ export function abhi(options = {}) {
     const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "block" || risk.verdict === "verify") return json(403, { ok: false, r: "blocked" });
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
+    if (await shedding(ctx)) return busy(ctx);
     const ch = await issueChallenge(key, ctx, tierFor(risk.score), risk.score, 0, "widget");
     return json(200, { ok: true, challenge: ch.client }, { "cache-control": "no-store" });
   }
@@ -252,7 +286,8 @@ export function abhi(options = {}) {
     }
 
     emit("pass", ctx, { reasons, score, tier: ch.tier, ms: elapsed, kind: ch.k });
-    const ttl = Math.round(cfg.tokenTTL / (1 + ch.su * 2 + (score >= cfg.thresholds.stepUp ? 1 : 0)));
+    let ttl = Math.round(cfg.tokenTTL / (1 + ch.su * 2 + (score >= cfg.thresholds.stepUp ? 1 : 0)));
+    if (ch.a && shield) ttl = Math.min(ttl, shield.attackPassTTL);
     if (ch.k === "widget") {
       const id = b64u(randomBytes(12));
       const token = await seal(key, "wtk", { id, exp: Date.now() + 5 * 60_000, s: score });
@@ -296,10 +331,11 @@ export function abhi(options = {}) {
     const { N, r, count, bits } = cfg.pow;
     const now = Date.now();
     const id = b64u(randomBytes(12));
-    const b = bits[Math.min(tier, bits.length - 1)];
+    const attack = !!shield && (await shield.underAttack());
+    const b = Math.min(24, bits[Math.min(tier, bits.length - 1)] + (attack ? shield.extraBits : 0));
     const ch = {
       v: 1, id, k: kind, s: b64u(randomBytes(16)), t: now, e: now + cfg.challengeTTL * 1000,
-      n: N, r, c: count, b, tier, sr: serverScore, su: stepUps,
+      n: N, r, c: count, b, tier, sr: serverScore, su: stepUps, a: attack ? 1 : 0,
       nk: await bindHash(ctx), uh: await uaHash(ctx),
       lw: randomInt(24, 180), lp: randomInt(1, 9),
     };
@@ -312,9 +348,10 @@ export function abhi(options = {}) {
     return seal(key, "tok", { v: 1, exp: Date.now() + ttl * 1000, nk: await bindHash(ctx), uh: await uaHash(ctx), tier });
   }
 
-  async function hasPass(key, ctx) {
+  // The signature of a valid pass cookie (a stable id for that pass), else null.
+  async function passId(key, ctx) {
     const tok = readCookie(ctx.headers.get("cookie"), cfg.cookie);
-    return !!tok && checkToken(key, tok, ctx);
+    return tok && (await checkToken(key, tok, ctx)) ? tok.slice(tok.indexOf(".") + 1) : null;
   }
 
   async function checkToken(key, str, ctx) {
@@ -401,7 +438,7 @@ export function abhi(options = {}) {
       const { ok } = await guard.validate(ctx.headers.get("x-abhi-token"));
       return ok ? null : refuse(403, "captcha_required");
     }
-    return (await hasPass(key, ctx)) ? null : refuse(401, "required", { "x-abhi": "challenge" });
+    return (await passId(key, ctx)) ? null : refuse(401, "required", { "x-abhi": "challenge" });
   }
 
   // ------------------------------------------------------------- adapters
@@ -476,12 +513,14 @@ export function abhi(options = {}) {
      * Extra protection for one API route: needs a verified visitor, refuses
      * cross-origin writes and rate limits each client. With `captcha: true` it
      * needs a fresh widget token in the `x-abhi-token` header instead of the
-     * pass cookie. `name` keys the rate limit; set it if instances that share
-     * a store don't create their routes in the same order.
+     * pass cookie. Routes with the same settings share one rate limit; give
+     * them different `name`s to count them separately.
      */
     api({ limit = 60, windowMs = 60_000, captcha = false, name } = {}) {
       if (!(limit >= 1 && windowMs >= 1)) throw new Error("abhi: api limit and windowMs must be positive");
-      const rule = { bucket: `api:${name ?? apiRoutes++}`, limit, windowMs, captcha };
+      // Derived from the settings, not a counter: in a Worker this is called
+      // inside each request, and a new bucket every time would limit nothing.
+      const rule = { bucket: `api:${name ?? `${limit}/${windowMs}/${captcha}`}`, limit, windowMs, captcha };
       return {
         /** Resolves to a Response refusing the request, or null to let it through. */
         fetch: (request, info) => checkAPI(fromRequest(request, info), rule),
@@ -500,7 +539,7 @@ export function abhi(options = {}) {
     async isVerified(request, info) {
       const key = await keyP;
       const ctx = fromRequest(request, info);
-      return !(await banned(ctx)) && hasPass(key, ctx);
+      return !(await banned(ctx)) && !!(await passId(key, ctx));
     },
   };
 
@@ -515,11 +554,13 @@ export function abhi(options = {}) {
     // Concatenate, don't resolve: "//x/api" must stay a path (not become host
     // "x"), and a junk Host header must not throw.
     const target = (req.originalUrl || req.url || "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
-    const url = new URL(`${tls ? "https" : "http"}://localhost${target.startsWith("/") ? "" : "/"}${target}`);
+    const raw = target.startsWith("/") ? target : `/${target}`;
+    const url = new URL(`${tls ? "https" : "http"}://localhost${raw}`);
     url.host = host;
+    const rewritten = url.pathname !== raw.split(/[?#]/, 1)[0];
     const ip = clientIP(headers, req.socket && req.socket.remoteAddress, cfg.trustProxy);
     return makeCtx({
-      method: req.method, url, headers, ip,
+      method: req.method, url, headers, ip, rewritten,
       readBody: (max) => new Promise((resolve, reject) => {
         if (typeof req.body === "string") return resolve(req.body);
         if (req.body instanceof Uint8Array) return resolve(Buffer.from(req.body).toString("utf8"));
@@ -551,6 +592,7 @@ function validate(cfg) {
   // An empty list would compare every hash against `undefined` and accept any nonce.
   if (!Array.isArray(bits) || !bits.length || !bits.every((b) => b >= 0 && b <= 24)) throw new Error("abhi: pow.bits must be a non-empty array of 0..24");
   if (cfg.secret !== undefined && String(cfg.secret).length < 16) throw new Error("abhi: secret must be at least 16 characters");
+  if (!(cfg.passLimit === false || cfg.passLimit >= 0)) throw new Error("abhi: passLimit must be a number of requests per minute, or false");
 }
 
 function buildRanges(user = {}) {
@@ -605,6 +647,20 @@ function json(status, obj, headers = {}) {
   return new Response(JSON.stringify(obj), {
     status,
     headers: { "content-type": "application/json", "cache-control": "no-store", "x-robots-tag": "noindex", ...headers },
+  });
+}
+
+// Deliberately tiny, and it retries by itself. Jitter keeps the retries from
+// arriving all at once.
+function busy(ctx) {
+  const wait = String(3 + Math.floor(Math.random() * 8));
+  if (!ctx.navigation) return json(503, { ok: false, r: "busy" }, { "retry-after": wait });
+  return new Response("Busy right now. This page retries by itself.", {
+    status: 503,
+    headers: {
+      "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex",
+      "retry-after": wait, refresh: wait,
+    },
   });
 }
 

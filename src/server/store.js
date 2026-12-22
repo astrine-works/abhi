@@ -1,5 +1,6 @@
 // State abhi needs across requests: spent challenges (replay protection),
-// rate-limit counters, honeypot bans and the reverse-DNS cache.
+// rate-limit counters, honeypot bans, the attack-mode flag and the reverse-DNS
+// cache.
 //
 // Any object with these async methods works, so a Redis / KV / Durable Object
 // backed store can be dropped in for multi-instance deployments:
@@ -12,7 +13,7 @@ export function memoryStore({ maxKeys = 200_000, sweepMs = 30_000 } = {}) {
   const m = new Map();
   const live = (e, now) => e && e.exp > now;
   // Losing these re-opens replay or lifts a ban, so a flood evicts them last.
-  const KEEP = /^(?:sp|wt|ban):/;
+  const KEEP = /^(?:sp|wt|ban|sh):/;
 
   // Swept on write, not on a timer: Workers forbid timers at module scope,
   // which is where guards get built.

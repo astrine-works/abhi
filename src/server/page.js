@@ -1,7 +1,7 @@
 // The interstitial ("checking your browser") and the blocked page.
-// Deliberately tiny: one HTML response, inline CSS + JS under a nonce CSP,
-// no external fonts or images, and no site content for crawlers to classify.
-import { CLIENT_JS } from "./assets.js";
+// Deliberately tiny, so a flood of unverified hits is cheap to answer: inline
+// CSS, the script in one cacheable file under a nonce CSP, no external fonts
+// or images, and no site content for crawlers to classify.
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const safeJSON = (o) => JSON.stringify(o).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
@@ -51,14 +51,14 @@ function shell({ nonce, title, body, brand, id }) {
     (brand ? `<div class="ft"><b>abhi</b> · ${esc(id)}</div>` : "") + `</body></html>`;
 }
 
-export function renderChallenge({ config, prefix, nonce, title, brand, trap, id, host }) {
+export function renderChallenge({ config, prefix, nonce, version, title, brand, trap, id, host }) {
   const body =
     `<main class="a" id="abhi" data-s="work">${RING}<div><p class="h" id="abhi-h">${esc(host || "")}</p>` +
     `<p class="m" id="abhi-m" role="status" aria-live="polite">checking your browser</p>` +
     `<noscript><style nonce="${nonce}">#abhi-m{display:none}.b{animation:none!important}</style><p class="m">enable javascript to continue</p></noscript>` +
     `</div></main><a class="hp" href="${esc(trap)}" rel="nofollow" tabindex="-1" aria-hidden="true">status</a>` +
     `<script type="application/json" id="abhi-d">${safeJSON({ ...config, p: prefix })}</script>` +
-    `<script nonce="${nonce}">${CLIENT_JS}</script>`;
+    `<script nonce="${nonce}" src="${esc(prefix)}/c.js?v=${version}"></script>`;
   return shell({ nonce, title, body, brand, id });
 }
 

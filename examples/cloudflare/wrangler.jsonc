@@ -1,0 +1,19 @@
+{
+  "name": "abhi-guard",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Your domain, so the Worker sits in front of your site:
+  // "routes": [{ "pattern": "example.com/*", "zone_name": "example.com" }],
+
+  // Shared replay protection, bans and rate limits.
+  "durable_objects": { "bindings": [{ "name": "ABHI_STORE", "class_name": "AbhiStore" }] },
+  "migrations": [{ "tag": "abhi-v1", "new_sqlite_classes": ["AbhiStore"] }],
+
+  // Cheap early drop: 200 requests per 10 seconds per visitor. Raise it if
+  // your pages load a lot of files.
+  "ratelimits": [{ "name": "ABHI_LIMIT", "namespace_id": "1001", "simple": { "limit": 200, "period": 10 } }],
+
+  "observability": { "enabled": true }
+}

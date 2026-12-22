@@ -4,6 +4,8 @@
 
 ![abhi's checking screen: a thin progress ring next to the site name, then a filled check and "verified"](docs/checking.png)
 
+**New here? Read the [guide](docs/guide.md).** It covers setup, flood protection and updating in plain language. This page is the reference.
+
 - **No content without a real browser.** Unverified requests get a tiny `noindex` page with nothing to scrape or categorize.
 - **Proof of work that browsers solve at native speed.** scrypt in a WASM module that abhi assembles at runtime. Native solvers get no speed edge.
 - **Sees through automation.** Puppeteer, Playwright, Selenium, jsdom and the puppeteer-extra stealth plugin get caught by in-page checks.
@@ -30,7 +32,7 @@ app.listen(3000);
 
 That's it. Every page is now behind the checking screen. A visitor who passes gets a signed cookie and isn't checked again for 6 hours.
 
-**Web-standard runtimes** (Bun, Deno, Cloudflare Workers, Hono: anything with `Request` / `Response`):
+**Web-standard runtimes** (Bun, Deno, Hono: anything with `Request` / `Response`). On Cloudflare Workers, use [`examples/cloudflare`](examples/cloudflare), which shares state through a Durable Object.
 
 ```js
 export default {
@@ -56,38 +58,11 @@ export default {
 const { ok } = await guard.validate(req.body["abhi-token"]); // tokens are single use
 ```
 
-## Protecting API endpoints
+## API endpoints and floods
 
-The global middleware already answers unverified API calls with a JSON `401` (`abhi_required`). `guard.api()` adds limits to a single route:
+The middleware answers unverified API calls with a JSON `401`. `guard.api({ limit, windowMs, captcha, name })` adds a per-route limit, and works as `.node()` middleware or `.fetch(request, { ip })`. WebSocket upgrades don't pass through middleware, so check them with `guard.isVerified()`.
 
-```js
-app.post("/api/save", guard.api({ limit: 30 }).node(), handler);                 // 30 calls a minute
-app.post("/api/signup", guard.api({ limit: 5, captcha: true }).node(), handler); // one captcha per call
-```
-
-```js
-// Web-standard runtimes
-const refused = await saveLimit.fetch(request, { ip }); // saveLimit = guard.api({ limit: 30 })
-if (refused) return refused;
-```
-
-Each route refuses known bots and banned clients, rate limits per IP (per /64 on IPv6), refuses cross-origin writes, and needs the pass cookie. With `captcha: true` it needs a widget token in the `x-abhi-token` header in place of the cookie:
-
-```js
-const widget = document.querySelector("abhi-widget");
-await fetch("/api/signup", { method: "POST", headers: { "x-abhi-token": widget.token }, body });
-widget.reset(); // tokens are single use
-```
-
-On the page, reload when a pass has expired, so the checking screen can renew it:
-
-```js
-if (res.headers.get("x-abhi") === "challenge") location.reload();
-```
-
-Options: `limit` (60), `windowMs` (60000), `captcha` (false), `name` (rate-limit key; set it if instances sharing a store register routes in a different order).
-
-Webhooks and server-to-server or mobile clients can't run the checking screen. Exclude those paths with `protect` and authenticate them yourself. WebSocket upgrades don't pass through middleware, so check them with `guard.isVerified()`.
+Every pass is capped at `passLimit` requests a minute. `shield: true` adds attack mode (harder puzzle, shorter passes) and overflow handling for new visitors. Details are in the [guide](docs/guide.md#flood-ddos-protection).
 
 ## How it stops bots
 
@@ -181,14 +156,18 @@ blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status:
 | `networks` | `{ filter: "risky", datacenter: "risky" }` | action per range group |
 | `trustProxy` | `false` | `true` (one proxy), a hop count, or `"cloudflare"`. The client IP is counted from the right of `X-Forwarded-For`. Only set it if clients can't reach your server directly. |
 | `protect` | all | `(ctx) => boolean`: which requests to guard |
-| `store` | in-memory | any `{ get, set, add, incr }`. Use Redis or a Durable Object when you run several instances (Cloudflare Workers always does). Not Workers KV: it has no atomic `add`, so solved challenges could be replayed. |
+| `passLimit` | `1200` | requests per minute one pass may make, or `false` |
+| `shield` | off | `true`, or `{ attackAt: 600, attackMs: 300000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100 }`. Counted per instance. |
+| `limiter` | none | `(clientKey) => boolean`, run before anything else; `false` answers `429` |
+| `rateLimit` | `{ windowMs: 60000, challenges: 40, verifies: 30 }` | per-client limits on checks and answers |
+| `store` | in-memory | any `{ get, set, add, incr }`. Share one across instances: `abhi/redis`, or the Durable Object in `abhi/cloudflare`. Not Workers KV: it has no atomic `add`, so solved challenges could be replayed. |
 | `log` | none | `(event) => void` with `type`, `ip`, `reasons`, `score`, `id` |
 | `blocked` | built-in | see above |
 | `brand` | `true` | show the small "abhi · id" footer |
 
 ## Limits
 
-- **abhi is not network-level DDoS protection.** A flood that fills your uplink or connection table never reaches your code. Put a CDN or your host's DDoS filtering in front.
+- **abhi is not network-level DDoS protection.** The rate limits and shield handle request floods that reach your code. A flood that fills your uplink or connection table never does, so put a CDN or your host's DDoS filtering in front.
 - **The environment report is client-side.** A bot author who reverse-engineers abhi and forges a clean report can pass. So can someone driving a real, headed browser on residential IPs. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
 - **Headful Chrome driven over CDP without stealth patches,** on a real desktop with a GPU, only trips the CDP probe. It gets the harder puzzle, not a block. The same goes for a real person with DevTools open.
 - **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.
@@ -198,10 +177,10 @@ blocked: { handler: (ctx, { id, reason, code }) => new Response("…", { status:
 ## Project layout
 
 ```
-src/server/   guard, risk scoring, bot database, tokens, pages, blocked screen
+src/server/   guard, risk scoring, bot database, tokens, pages, blocked screen, shield, Redis and Cloudflare stores
 src/client/   checking-screen script, environment checks, worker pool, widget
 src/shared/   scrypt (JS), the WASM ROMix emitter, signal masking
-examples/     demo server and an example blocked folder
+examples/     demo server, Cloudflare Worker and an example blocked folder
 scripts/      build (bundles the client into src/server/assets.js) and bench
 test/         node:test suite
 ```
