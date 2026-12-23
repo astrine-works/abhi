@@ -248,14 +248,14 @@ From the outside in. Each layer is cheaper than the one after it.
 
 1. **Your host or CDN** absorbs what's bigger than your connection.
 2. **The firewall rules** drop addresses that open too many connections.
-3. **`harden`** closes connections that are slow, idle, too many, or from a client that's over its limit.
-4. **`clientLimit`** cuts off a client that sends too much. Being refused counts 6 times.
+3. **`harden`** closes connections that are slow, idle, too many, or from a client that's over its limit. When every slot is taken, unfinished requests make room for new ones.
+4. **`clientLimit`** cuts off a client that sends too much. Being refused counts 6 times. People at the same address who have a pass can go on, within a limit of their own.
 5. **Rate limits and bans** cap how many checks each client gets.
-6. **`shield`** makes new visitors queue, and the puzzle harder.
+6. **`shield`** makes new visitors queue, and the puzzle harder. Those it turns away cost a shared store nothing.
 7. **The puzzle** makes every new pass cost real computing time.
 8. **`passLimit`** caps what a pass is good for.
 
-People who already have a pass skip 5 to 7.
+People who already have a pass skip 5 to 7. Only a [trap-link or hand-set ban](configuration.md#strikes-and-banms) stops them.
 
 A flood that ignores cookies gets stuck at step 6 while browsers move up in line. To get further, an attacker needs a lot of machines that each act like a real browser. With enough of those, any site goes down. No product changes that, only how many it takes.
 
@@ -320,6 +320,7 @@ FIREWALL=1 npm run flood          # with the firewall rules
 | `solvers` | a botnet that solves every puzzle |
 | `farm` | collects passes from one address, then floods with them |
 | `slowloris` | 12,000 connections that never finish their request |
+| `uploads` | 12,000 connections that never finish sending an answer |
 | `connects` | opens and drops connections |
 
 `member%` and `visitor%` are what counts: how many people with a pass, and how many new ones, got their page during the attack. New visitors in line need about 5 seconds, so use 30-second runs for a fair `visitor%`.

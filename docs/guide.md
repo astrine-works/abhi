@@ -29,7 +29,7 @@ openssl rand -base64 32
 
 Save it as an environment variable called ABHI_SECRET. Keep it private: whoever has it can make their own passes.
 
-**2. Install abhi** (Node 18 or newer, Bun or Deno):
+**2. Install abhi** (Node 20 or newer, Bun or Deno):
 
 ```
 npm install @astrine-works/abhi
@@ -52,7 +52,7 @@ const guard = abhi({ secret: process.env.ABHI_SECRET, shield: true });
 app.use(guard.node()); // before your routes, static files and body parsers
 app.get("/", (req, res) => res.send("your page"));
 
-harden(app.listen(process.env.PORT), guard);
+harden(app.listen(process.env.PORT || 3000), guard);
 ```
 
 Order matters: whatever comes before **guard.node()** isn't protected.
@@ -74,7 +74,7 @@ app.addHook("onRequest", (request, reply, done) => {
 app.get("/", async () => "your page");
 
 harden(app.server, guard);
-await app.listen({ port: process.env.PORT, host: "127.0.0.1" });
+await app.listen({ port: process.env.PORT || 3000, host: "0.0.0.0" });
 ```
 
 ### Plain Node
@@ -96,7 +96,7 @@ const server = createServer((req, res) => {
     res.end("your page");
   });
 });
-harden(server, guard).listen(process.env.PORT);
+harden(server, guard).listen(process.env.PORT || 3000);
 ```
 
 ### Hono
@@ -120,10 +120,10 @@ app.use(async (c, next) => {
 });
 app.get("/", (c) => c.text("your page"));
 
-harden(serve({ fetch: app.fetch, port: +process.env.PORT }), guard);
+harden(serve({ fetch: app.fetch, port: +(process.env.PORT || 3000) }), guard);
 ```
 
-On Bun or Deno, import getConnInfo from "hono/bun" or "hono/deno", and leave out **harden** and **serve**.
+On Bun or Deno, import getConnInfo from "hono/bun" or "hono/deno", leave out **harden**, and replace the **serve** line with `export default app` on Bun or `Deno.serve(app.fetch)` on Deno.
 
 ### Bun
 
@@ -133,7 +133,7 @@ import { abhi } from "@astrine-works/abhi";
 const guard = abhi({ secret: process.env.ABHI_SECRET, shield: true });
 
 Bun.serve({
-  port: process.env.PORT,
+  port: process.env.PORT || 3000,
   async fetch(request, server) {
     const blocked = await guard.fetch(request, { ip: server.requestIP(request)?.address });
     return blocked || new Response("your page");
@@ -148,7 +148,7 @@ import { abhi } from "@astrine-works/abhi";
 
 const guard = abhi({ secret: Deno.env.get("ABHI_SECRET"), shield: true });
 
-Deno.serve({ port: +Deno.env.get("PORT") }, async (request, info) => {
+Deno.serve({ port: +(Deno.env.get("PORT") || 3000) }, async (request, info) => {
   const blocked = await guard.fetch(request, { ip: info.remoteAddr.hostname });
   return blocked || new Response("your page");
 });
@@ -178,10 +178,10 @@ Always pass the visitor's IP address. Without it, abhi can't rate limit or ban a
 ### Only protect part of a site
 
 ```js
-abhi({ secret, protect: (ctx) => ctx.url.pathname.startsWith("/members/") });
+abhi({ secret, protect: (ctx) => ctx.url.pathname.toLowerCase().startsWith("/members/") });
 ```
 
-Return true for what should be protected. Mount abhi for the whole site and choose here. If you'd rather mount it under one path, read about [prefix](configuration.md#prefix) first.
+Return true for what should be protected. Lower-case the path first: Express and some other routers treat `/Members/` the same as `/members/`. Mount abhi for the whole site and choose here. If you'd rather mount it under one path, read about [prefix](configuration.md#prefix) first.
 
 ## Check that it works
 
@@ -250,7 +250,7 @@ An office or school often shares one address. If real visitors hit these, [raise
 
 **shield: true** adds two more defences. Neither one touches people who already have a pass.
 
-- **Attack mode.** When more than 600 new visitors arrive in a minute, the puzzle gets 4 times harder and new passes only last 15 minutes. It switches off by itself once things have been calm for 5 minutes.
+- **Attack mode.** When more than 600 new visitors arrive in a minute, from at least 100 addresses, the puzzle gets 4 times harder and new passes only last 15 minutes. It switches off by itself once things have been calm for 5 minutes.
 - **Waiting line.** Past 100 new visitors in a single second, the extras get a tiny "busy" page that retries on its own after a few seconds. Browsers that waited get in through a separate, wider line, so a flood can't keep them out by being faster.
 
 These count per server, and a popular site may need them higher:
@@ -384,6 +384,17 @@ abhi remembers bans, limits and used puzzles in memory. With several servers, or
 ## Updating
 
 Run the install command again, then check what changed since your version.
+
+From 0.4:
+
+- **Node 20 or newer.** Node 18 never worked: every check failed.
+- **Settings are checked at startup.** A misspelled name or action under `bots`, `networks`, `ranges`, `thresholds` or `rateLimit`, a text value for `trustProxy`, or a bad range now throws where it used to be ignored.
+- A bot you `"allow"` by user agent can still read pages, but no longer skips `guard.api()`.
+- A list in `ranges.block` now wins over a bot you allow.
+- `protect` no longer exempts a path spelled with `//`, needless escapes or a hidden `..` unless its plain spelling is exempt too.
+- Bans for strikes and the trap link no longer cut off visitors who already hold a pass at the same address. Bans set by hand still do.
+- New: the [panel](configuration.md#panel) and [`detectFilters`](configuration.md#detectfilters).
+- Fixed: visitors at 150% or 175% display scaling, or using an iPad's desktop view, were blocked.
 
 From 0.3:
 

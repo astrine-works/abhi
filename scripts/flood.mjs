@@ -50,6 +50,7 @@ const ATTACKS = {
   solvers: { note: "botnet that solves every puzzle", bits: 2 },
   farm: { note: "1 address collects passes, then floods the site with them", bits: 2 },
   slowloris: { note: "12,000 connections that never finish their headers" },
+  uploads: { note: "12,000 connections that never finish sending an answer" },
   connects: { note: "60 addresses open and drop connections without asking for anything" },
 };
 
@@ -247,12 +248,14 @@ const roles = {
         s.setTimeout(1000, () => s.destroy());
       }));
     }
-    if (kind === "slowloris") {
+    if (kind === "slowloris" || kind === "uploads") {
+      const start = kind === "slowloris" ? `GET / HTTP/1.1\r\nhost: localhost\r\nx-a: `
+        : `POST /.abhi/verify HTTP/1.1\r\n${Object.entries(API).map(([k, v]) => `${k}: ${v}`).join("\r\n")}\r\ncontent-length: 5000\r\n\r\n`;
       const open = () => {
         if (end()) return;
         const s = connect({ host: HOST, port: PORT, localAddress: next() });
         sent++;
-        s.on("connect", () => s.write(`GET / HTTP/1.1\r\nhost: localhost\r\nx-a: `));
+        s.on("connect", () => s.write(start));
         const drip = setInterval(() => s.write("b"), 1000);
         s.on("error", () => {});
         s.on("close", () => { clearInterval(drip); setTimeout(open, 100); });
@@ -287,7 +290,9 @@ async function run(kind) {
   target.send("report");
   const t = await target.next();
   const [member, visitor, ...attackers] = await Promise.all(crew.map((p) => p.next()));
-  for (const p of [target, ...crew]) p.kill("SIGKILL");
+  // Gone for good before the next run, which needs the port.
+  for (const p of crew) p.kill("SIGKILL");
+  await new Promise((r) => { target.once("exit", r); target.kill("SIGKILL"); });
   const sent = attackers.reduce((n, a) => n + a.sent, 0), bytes = attackers.reduce((n, a) => n + a.bytes, 0);
   const pct = (x) => `${Math.round(x * 100)}%`, ms = (x) => (x === undefined ? "-" : `${Math.round(x)}ms`);
   console.log([kind.padEnd(10), `${Math.round(sent / SECS)}/s`.padStart(9), pct(member.ok).padStart(7), ms(member.p50).padStart(8), ms(member.p99).padStart(8),

@@ -7,7 +7,7 @@
 //
 // Server side: `await guard.validate(form.get("abhi-token"))` -> { ok }.
 // Attributes: prefix (default "/.abhi"), name (input name), auto (solve on load).
-// Events: "abhi:solve" (detail.token), "abhi:error".
+// Events: "abhi:solve" (detail.token), "abhi:expired", "abhi:error".
 import { maskSignals } from "../shared/mask.js";
 import { collectSignals, watchInput } from "./signals.js";
 import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
@@ -87,6 +87,12 @@ class AbhiWidget extends HTMLElement {
       this._input.value = data.token;
       this._btn.dataset.s = "ok";
       this._label.textContent = "verified";
+      // The server drops the token after 5 minutes: don't keep showing "verified".
+      this._expiry = setTimeout(() => {
+        this.reset();
+        this.dispatchEvent(new CustomEvent("abhi:expired", { bubbles: true }));
+        if (this.hasAttribute("auto")) this.run();
+      }, 270_000);
       this.dispatchEvent(new CustomEvent("abhi:solve", { bubbles: true, detail: { token: data.token } }));
     } catch (err) {
       this._btn.dataset.s = "err";
@@ -101,6 +107,7 @@ class AbhiWidget extends HTMLElement {
   }
 
   reset() {
+    clearTimeout(this._expiry);
     this._input.value = "";
     this._btn.disabled = false;
     this._btn.dataset.s = "idle";

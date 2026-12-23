@@ -1,18 +1,20 @@
 // Demo: a tiny site behind abhi.  node examples/node-server.mjs
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
 import { abhi } from "../src/server/index.js";
 import { harden } from "../src/server/node.js";
 
 const guard = abhi({
   // new secret per restart so you can watch the checking screen again
-  secret: process.env.ABHI_SECRET || `demo-secret-${process.pid}-${Date.now()}`,
+  secret: process.env.ABHI_SECRET || randomBytes(32).toString("hex"),
   // ABHI_BITS=13,13,13 makes the puzzle slow enough to watch the screen.
   pow: process.env.ABHI_BITS ? { bits: process.env.ABHI_BITS.split(",").map(Number) } : undefined,
   // A folder with index.html (+ any css/images). Set ABHI_BLOCKED=builtin to see the default page.
   // ABHI_PANEL_PASSWORD (12+ chars) turns on http://localhost:8787/.abhi/panel
   panel: process.env.ABHI_PANEL_PASSWORD && { password: process.env.ABHI_PANEL_PASSWORD },
   detectFilters: true,
-  blocked: process.env.ABHI_BLOCKED === "builtin" ? undefined : new URL("./blocked", import.meta.url).pathname,
+  blocked: process.env.ABHI_BLOCKED === "builtin" ? undefined : fileURLToPath(new URL("./blocked", import.meta.url)),
   log: (e) => console.log(`[abhi] ${e.type.padEnd(9)} ${e.ip || "-"} ${e.path} ${(e.reasons || []).join(" ")}${e.score !== undefined ? ` score=${e.score}` : ""}${e.ms ? ` ${e.ms}ms` : ""}`),
 });
 await guard.preload();
@@ -28,7 +30,7 @@ harden(createServer((req, res) => {
     }
     if (req.url === "/form" && req.method === "POST") {
       let body = "";
-      req.on("data", (c) => (body += c));
+      req.on("data", (c) => { if ((body += c).length > 65536) req.destroy(); }); // never buffer without a limit
       req.on("end", async () => {
         const token = new URLSearchParams(body).get("abhi-token");
         const result = await guard.validate(token);

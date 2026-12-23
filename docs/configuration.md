@@ -73,8 +73,10 @@ abhi({ secret, protect: (ctx) => !ctx.url.pathname.startsWith("/webhooks/") });
 It gets the [context object](reference.md#the-context-object), may be async, and isn't asked about abhi's own URLs under `prefix`. Unprotected requests still count towards [`clientLimit`](#clientlimit).
 
 - Match with a trailing slash (`/webhooks/`). `startsWith("/web")` would also open `/web-admin`.
-- To guard only part of a site, return `true` for that part: `(ctx) => ctx.url.pathname.startsWith("/admin/")`.
-- On Node, a path the URL parser had to clean up (`/webhooks/../admin`) is always guarded.
+- Express and some other routers ignore case. When you list what to guard, compare in lower case: `ctx.url.pathname.toLowerCase().startsWith("/admin/")`.
+- A path spelled with `//` or needless escapes (`/%61dmin`) is guarded if its plain spelling would be.
+- To guard only part of a site, return `true` for that part: `(ctx) => ctx.url.pathname.toLowerCase().startsWith("/admin/")`.
+- On Node, a path the URL parser had to clean up (`/webhooks/../admin`) is always guarded. So is, everywhere, one that hides `..` behind an encoded slash (`/webhooks/..%2Fadmin`).
 - Never exempt by a header the client controls, such as `user-agent`.
 
 ### `trustProxy`
@@ -117,7 +119,7 @@ Called with every decision: blocked, challenged, passed and so on. The [referenc
 abhi({ secret, log: (event) => console.log(event.type, event.ip, event.path, event.reasons) });
 ```
 
-Errors you throw in it are swallowed. It runs once per refused request, so during a flood don't do anything slow in it. Clients that hit `clientLimit` are only logged once.
+Errors in it are swallowed, also if it's async. It runs once per refused request, so during a flood don't do anything slow in it. Clients that hit `clientLimit` are only logged once.
 
 ### `panel`
 
@@ -132,7 +134,7 @@ abhi({ secret, panel: { password: process.env.ABHI_PANEL_PASSWORD } });
 | `password` | required | at least 12 characters. The browser asks for it; any user name works. |
 | `refresh` | `3` | seconds between updates while set to Live, `0` to update by hand only. The page updates in place; without JavaScript it reloads instead. |
 
-- **HTTPS only** (plain HTTP works on localhost). Behind a proxy that ends TLS, set [`trustProxy`](#trustproxy).
+- **HTTPS only** (plain HTTP works on localhost, but not through a proxy). Behind a proxy that ends TLS, set [`trustProxy`](#trustproxy).
 - **Guessing is limited** to 120 tries a minute per client.
 - **Counts are per process** and start again when it restarts. With several instances or on Cloudflare Workers each shows only its own share; use [`log`](#log) for totals.
 - It shows visitors' addresses and user agents, like your logs do. Give the password only to people who may read those.
@@ -179,7 +181,7 @@ What to do with programs that say who they are in their user agent.
 abhi({ secret, bots: { preview: "allow" } }); // links to your site get a preview again
 ```
 
-`"allow"` believes the user agent, and anyone can send any user agent. Only allow a category if you'd be fine with strangers seeing those pages without a check.
+`"allow"` believes the user agent, and anyone can send any user agent. Only allow a category if you'd be fine with strangers seeing those pages without a check. It doesn't open [`guard.api()`](reference.md#guardapioptions) routes.
 
 ### `allowSearchEngines`
 
@@ -225,6 +227,7 @@ abhi({
 - `"allow"` lets them in unchecked, `"block"` blocks them, `"risky"` gives them a harder puzzle (45 points of suspicion, 30 for `datacenter`).
 - Entries are addresses or CIDR ranges, or `{ cidr, label }`. The label shows up in your log.
 - The lists are checked in the order above, and the first match counts.
+- A blocked list beats everything else, including [`bots`](#bots) set to `"allow"`.
 - Setting `ranges.filter` replaces the built-in list. `filter: []` turns it off. To add to it, import `FILTER_NETWORKS` and spread it.
 - Think twice before `networks: { filter: "block" }`: real people behind those companies' proxies use the same addresses.
 
@@ -329,7 +332,7 @@ IPv6 addresses are counted by /48 as well, with 8 times the room (`clientLimit`)
 
 abhi's own files (scripts and your blocked page) are limited to 10 times `challenges` a minute.
 
-Raise these if hundreds of people share one address, as in a school.
+Raise these if hundreds of people share one address, as in a school. Raising `challenges` also lets more of them through the [waiting line](#shield) at once.
 
 ### `passLimit`
 
@@ -337,9 +340,11 @@ Requests a minute with one pass, so a bot that solves one puzzle can't use it fo
 
 ### `clientLimit`
 
-Requests a minute from one client, with any number of passes or none. Over it, requests get a bare `429` before abhi does any other work, and [`harden`](#harden) closes the connections. `false` turns it off.
+Requests a minute from one client, with any number of passes or none. Over it, requests without a pass get a bare `429` before abhi does any other work, and [`harden`](#harden) closes the connections. `false` turns it off.
 
 - **A request abhi refuses counts 6 times.** Browsers rarely get refused and floods always do. A flood is cut off after about 1,000 requests.
+- **People with a pass aren't cut off by someone else at their address.** Once an address is over, requests with a valid pass still go through: up to `passLimit` per pass, and `clientLimit` for all passes at that address together.
+- With [`harden`](#harden), opening a connection counts as one request. An address that's over gets another quarter of `clientLimit` in connections, for people there who have a pass. If someone uses those up as well, only connections that are already open keep working until the minute is over.
 - Private addresses (`10.x`, `192.168.x`, localhost, …) are exempt. If all your visitors seem to come from one, that's your proxy: set `trustProxy`.
 
 ### `limiter`
@@ -356,7 +361,9 @@ On Cloudflare, the rate limiting binding is [plugged in here](#cloudflare) for y
 
 A client that fails its check `strikes` times within `banMs` is banned for `banMs`. Automation, a clearly wrong answer to the puzzle or a score over `block` are strikes. An expired puzzle isn't. Each strike also adds 10 points to the client's next score.
 
-Following the invisible trap link on the checking page means a ban right away. Only programs that follow every link ever find it.
+Such a ban only stops visitors without a pass: they can't get one, or a form token, until it's over. People who already have a pass keep it, because many can share one address and any of them could collect strikes for all.
+
+Following the invisible trap link on the checking page means a ban right away. Like a ban for strikes, it doesn't cancel a pass someone at the same address already holds. A ban you set by hand does.
 
 Private addresses are never banned. To lift a ban early, see [removing a ban](reference.md#removing-a-ban).
 
@@ -370,7 +377,7 @@ abhi({ secret, shield: { attackAt: 3000, maxNewPerSecond: 500 } });
 
 | field | default | meaning |
 |---|---|---|
-| `attackAt` | `600` | new visitors in a minute that start attack mode |
+| `attackAt` | `600` | new visitors in a minute that start attack mode. One address, or IPv6 /48, counts for at most a hundredth of it, so it takes at least 100 of them. |
 | `attackMs` | `300000` | how long attack mode lasts after that |
 | `extraBits` | `2` | how much harder the puzzle gets: each one doubles the work |
 | `attackPassTTL` | `900` | longest a pass can last in attack mode, in seconds |
@@ -378,6 +385,7 @@ abhi({ secret, shield: { attackAt: 3000, maxNewPerSecond: 500 } });
 
 - **Waiting line.** Visitors over `maxNewPerSecond` get a tiny page that reloads itself after 2 to 5 seconds, and a signed cookie that lets them in through a separate line with 10 times the room. A flood that ignores cookies can't push them out.
 - **Blocked requests** over `maxNewPerSecond` get a one-line answer instead of your full blocked page.
+- **Scripts without a pass** over `maxNewPerSecond` get their `401` without a look at the bans, so they cost a shared store nothing.
 - Counts are per process. Whether attack mode is on is shared through the store.
 
 ## What visitors see
@@ -441,16 +449,16 @@ import { harden } from "@astrine-works/abhi/node";
 harden(app.listen(3000), guard, { maxConnections: 10_000 });
 ```
 
-For a Node server that visitors connect to directly. Middleware only sees complete requests. This handles clients that never complete one, or that open connections by the thousand. It takes a `node:http` or `node:https` server and returns it. Call it once, before or after `listen()`.
+For a Node server that visitors connect to directly. Middleware only sees complete requests. This handles clients that never complete one, or that open connections by the thousand. It takes a `node:http`, `node:https` or `node:http2` server and returns it. Call it once, before or after `listen()`.
 
 | option | default | meaning |
 |---|---|---|
-| `maxConnections` | `5000` | open connections in total. When it's full, whoever has waited longest without asking for anything is dropped. |
-| `perClient` | `200` | open connections per client. Private addresses are exempt. |
+| `maxConnections` | `5000` | open connections in total. When it's full, whoever has waited longest without asking for anything is dropped, then the oldest unfinished upload, then someone who stopped reading. |
+| `perClient` | `200` | open connections per client, and 8 times that per IPv6 /48. Private addresses are exempt. |
 | `headersMs` | `10000` | time to send a complete request header |
 | `stalledMs` | `60000` | how long a client may stop reading a response |
 
-- It also refuses connections from clients over `clientLimit`.
+- It also refuses connections from clients over [`clientLimit`](#clientlimit), after a few extra.
 - Keep `maxConnections` well under the process's open file limit (`ulimit -n`).
 - Slow handlers, streaming responses that make progress, and WebSockets are left alone.
 - With `trustProxy` set, only `headersMs` applies, because every connection is your proxy's.

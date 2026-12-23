@@ -115,8 +115,13 @@ export const UA_SIGNATURES = [
 // boundaries so phone models like "CUBOT" don't trip it.
 const GENERIC_CI = /\b(?:bot|crawler|spider|scraper)\b|(?:bot|crawler|spider)[\/;\s)]/i;
 
+// Some patterns above backtrack: 15KB of "yandex" cost 30ms of CPU a request.
+// No browser sends anything near this long.
+export const MAX_UA = 1024;
+
 export function classifyUA(ua) {
   if (!ua || !ua.trim()) return { cat: "tool", name: "empty-ua" };
+  if (ua.length > MAX_UA) return { cat: "tool", name: "oversized-ua" };
   ua = ua.replace(/cubot/gi, "phone"); // Cubot phones are not bots
   for (const s of UA_SIGNATURES) if (s.re.test(ua)) return { cat: s.cat, name: s.name };
   if (GENERIC_CI.test(ua)) return { cat: "generic", name: "generic" };

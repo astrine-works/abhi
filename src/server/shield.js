@@ -18,6 +18,7 @@ const DEFAULTS = { attackAt: 600, attackMs: 300_000, extraBits: 2, attackPassTTL
 const FLAG = "sh:attack";
 const REREAD_MS = 2000;
 const TICKET_LANE = 10; // times maxNewPerSecond
+const SHARE = 100; // clients it takes, at least, to start attack mode
 
 export function createShield(input, store) {
   if (!input) return null;
@@ -26,13 +27,29 @@ export function createShield(input, store) {
     if (!(opt[k] >= 0)) throw new Error(`abhi: shield.${k} must be a number >= 0`);
   }
 
-  let minute = 0, inMinute = 0, second = 0, newcomers = 0, returning = 0, blocks = 0;
+  const share = Math.max(1, Math.ceil(opt.attackAt / SHARE));
+  let minute = 0, inMinute = 0, second = 0, newcomers = 0, returning = 0, blocks = 0, strangers = 0;
   let attack = false, readAt = 0;
+  let from = new Map(); // client -> its part of inMinute, so never more than attackAt entries
 
   const tick = (now) => {
     const s = Math.floor(now / 1000);
-    if (s !== second) { second = s; newcomers = returning = blocks = 0; }
+    if (s !== second) { second = s; newcomers = returning = blocks = strangers = 0; }
   };
+
+  // Count a visit towards attack mode. True for the one that tips it over.
+  // A few busy addresses are for the rate limits: they must not be able to make
+  // the puzzle harder for everyone.
+  function tips(who, now) {
+    if (now - minute >= 60_000) { minute = now; inMinute = 0; from = new Map(); }
+    if (inMinute > opt.attackAt) return false;
+    if (who) {
+      const n = from.get(who) || 0;
+      if (n >= share) return false;
+      from.set(who, n + 1);
+    }
+    return ++inMinute > opt.attackAt;
+  }
 
   async function underAttack() {
     const now = Date.now();
@@ -52,16 +69,29 @@ export function createShield(input, store) {
       tick(Date.now());
       return ++blocks > opt.maxNewPerSecond;
     },
-    /** Count a new visitor. `shed`: turn them away for now. `started`: this one tipped the site into attack mode. */
-    async arrive(hasTicket) {
+    /** Count a script's request without a pass. True: too many right now to look up who is banned. */
+    scriptsFlooding() {
+      tick(Date.now());
+      return ++strangers > opt.maxNewPerSecond;
+    },
+    /** Is this lane used up for now? Doesn't count. */
+    full(hasTicket) {
+      tick(Date.now());
+      return hasTicket ? returning >= opt.maxNewPerSecond * TICKET_LANE : newcomers >= opt.maxNewPerSecond;
+    },
+    /**
+     * Count a new visitor. `who` is the address to hold it against, if it's one
+     * client's. `shed`: turn them away for now. `started`: this one tipped the
+     * site into attack mode.
+     */
+    async arrive(hasTicket, who) {
       const now = Date.now();
-      if (now - minute >= 60_000) { minute = now; inMinute = 0; }
       tick(now);
       const shed = hasTicket ? ++returning > opt.maxNewPerSecond * TICKET_LANE : ++newcomers > opt.maxNewPerSecond;
 
       let started = false;
       // Once per minute at most, so a long flood keeps extending the flag.
-      if (++inMinute === opt.attackAt + 1) {
+      if (tips(who, now)) {
         started = !(await underAttack());
         attack = true;
         readAt = now;

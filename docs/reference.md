@@ -25,7 +25,7 @@ What abhi exports, answers and logs. Options are in [configuration](configuratio
 
 `classifyUA(userAgent)` returns `{ cat, name }` for a known bot, else `null`. It's handy for testing a user agent against the [categories](configuration.md#bots).
 
-abhi is plain JavaScript modules (ESM) for Node 18 and up, with no dependencies. It has no type definitions yet.
+abhi is plain JavaScript modules (ESM) for Node 20 and up, with no dependencies. TypeScript definitions are included.
 
 ## The guard
 
@@ -60,7 +60,7 @@ Extra rules for an API route. Returns an object with `.node()` and `.fetch(reque
 app.post("/api/comment", guard.api({ limit: 10 }).node(), postComment);
 ```
 
-It refuses, in this order: banned clients, known bots, clients over the limit, writes from other sites (anything but GET, HEAD and OPTIONS), and clients without a pass or token.
+It refuses, in this order: banned clients (abhi's own [bans](configuration.md#strikes-and-banms) don't count against a valid pass), known bots (one you `"allow"` by user agent still needs a pass or token here), clients over the limit, writes from other sites (anything but GET, HEAD and OPTIONS), and clients without a pass or token.
 
 It works with or without `guard.node()` in front. If you use both, a visitor also needs a normal pass, even with `captcha: true`. Exempt the path with [`protect`](configuration.md#protect) if the token alone should do.
 
@@ -78,7 +78,7 @@ Checks a token from the [form widget](#the-form-widget). Resolves to:
 
 ### `guard.isVerified(request, info)`
 
-Resolves to `true` if the request carries a valid pass and its client isn't banned. Takes a `Request`, or Node's `req`. Counts nothing and answers nothing. Use it for WebSockets, which skip middleware ([recipe](guide.md#websockets)).
+Resolves to `true` if the request carries a valid pass and its client isn't banned, by hand. A ban for strikes or the trap link doesn't cancel a pass. Takes a `Request`, or Node's `req`. Counts nothing and answers nothing. Use it for WebSockets, which skip middleware ([recipe](guide.md#websockets)).
 
 ### Others
 
@@ -89,6 +89,7 @@ Resolves to `true` if the request carries a valid pass and its client isn't bann
 | `guard.flooding(ip)` | is this address over `clientLimit`? Synchronous, and per process. |
 | `guard.store` | the store in use |
 | `guard.config` | the options after merging. Changing them later isn't supported. |
+| `guard.connecting(ip)` | counts a new connection towards `clientLimit`. `true` means drop it. `harden` calls this for you. |
 | `guard.handle(ctx)` | like `fetch`, for a context you built yourself. Skips `clientLimit`. |
 
 ## The context object
@@ -133,6 +134,7 @@ It adds a hidden `abhi-token` field to the form. On the server, pass its value t
 | event | |
 |---|---|
 | `abhi:solve` | done. The token is in `event.detail.token`. |
+| `abhi:expired` | the token is about to run out (5 minutes), so the widget unticked itself. With `auto` it starts again. |
 | `abhi:error` | didn't work. The reason is in `event.detail.error`. |
 
 Both bubble, so you can listen on the form.
@@ -166,7 +168,7 @@ What visitors and your own scripts can get back. Refusals carry `x-abhi: challen
 | `403` (`blocked.status`) | blocked | the blocked page | `403` with `{ "error": "abhi_blocked", "id" }` |
 | `303` | blocked, with `blocked.redirect` | redirect | as above |
 | `429` | over a limit (no `x-abhi`) | `{ "ok": false, "r": "rate-limited" }` | the same |
-| `429` | over `clientLimit` on Node (no `x-abhi`) | empty, and the connection closes | the same |
+| `429` | over `clientLimit` on Node, without a pass (no `x-abhi`) | empty, and the connection closes | the same |
 | `503` | in the waiting line, or a search engine we can't check right now (no `x-abhi`) | "Busy right now", reloads itself | `{ "ok": false, "r": "busy" }` |
 
 `429` and `503` say when to come back in `retry-after`.
@@ -204,7 +206,7 @@ All under [`prefix`](configuration.md#prefix). Your app never sees them.
 | `pass` | solved, pass or form token given | `score`, `tier`, `ms` (how long it took), `kind` (`gate` or `widget`) |
 | `step-up` | sent a harder puzzle | `score`, `tier` |
 | `fail` | an answer was refused | `id`, sometimes `score` |
-| `block` | a request was refused | `id` if a blocked page was shown |
+| `block` | a request was refused. If a client reached `clientLimit` just by opening connections, `path` and `ua` are empty. | `id` if a blocked page was shown |
 | `ban` | a client was banned, for `strikes` or `honeypot` | |
 | `allow` | let in without a check (`bots`, `ranges.allow`, a verified search engine) | |
 | `attack` | attack mode started | |
@@ -244,7 +246,7 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | `sig:missing`, `sig:malformed` | blocks | broken or made-up report |
 | `sig:realm-mismatch:…`, `sig:gpu-spoofed`, `sig:ua-differs-from-http`, `sig:engine:…` | 50 | the browser lies about itself |
 | `sig:worker-ua-differs` | 45 | |
-| `sig:tampered:…`, `sig:worker-gpu-differs` | 40 | |
+| `sig:tampered:…`, `sig:worker-gpu-differs` | 40 | `tampered` counts 20 if only the language settings were patched |
 | `sig:worker-platform-differs`, `sig:platform:…`, `sig:permission-inconsistency`, `sig:no-pointer-device` | 35 | |
 | `sig:devtools-protocol` | 30 | a debugger is attached, or DevTools is open |
 | `sig:software-gl` | 30 | no real graphics card: a server or virtual machine |
@@ -275,7 +277,7 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 
 ### Memory
 
-The default. `memoryStore({ maxKeys: 200_000, sweepMs: 30_000 })` changes how many entries it may hold and how often expired ones are cleared. When full, it forgets rate limits before bans and used puzzles.
+The default. `memoryStore({ maxKeys: 200_000, sweepMs: 30_000 })` changes how many entries it may hold and how often expired ones are cleared. When full, it forgets rate limits first, then used puzzles and strikes, and bans last.
 
 ### Redis
 
@@ -289,7 +291,7 @@ abhi({ secret, store });
 
 Works with Redis and Valkey. A second argument, `{ prefix: "mysite:" }`, changes the key prefix from `abhi:`. Do that if several sites share one Redis.
 
-- **If Redis is down, requests fail.** abhi would rather show an error than let everyone in.
+- **If Redis is down, requests fail.** abhi would rather show an error than let everyone in. The same goes for any shared store that takes more than 2 seconds to answer.
 - Don't let Redis throw away abhi's keys when memory is full, or used puzzles work again. Set `maxmemory-policy` to `noeviction`.
 - Keep it close to your server. A page load with a pass takes 2 commands, one after the other.
 
@@ -316,6 +318,8 @@ Values are numbers. `add` and `incr` **have to be atomic**: if two calls to `add
 await guard.store.set("ban:203.0.113.9/32", 0, 1);
 await guard.store.set("st:203.0.113.9/32", 0, 1); // its strikes, too
 ```
+
+To ban someone by hand, set it to `1` for as long as you like, in milliseconds. That also stops people who have a pass. `2` is what abhi sets for strikes: it only stops people without one.
 
 For IPv6, write the /64 out in full: `ban:2001:db8:1:2:0:0:0:0/64`.
 

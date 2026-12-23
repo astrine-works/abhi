@@ -330,9 +330,10 @@ test("assets are served", async () => {
   assert.equal((await get(g, "/.abhi/widget.js")).status, 200);
 });
 
-async function passCookie(g, ip = IP) {
-  const cfg = await challenge(g, ip);
-  const res = await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode(cleanSignals(cfg), cfg) }, ip);
+async function passCookie(g, ip = IP, headers = {}) {
+  const cfg = configFrom(await (await get(g, "/", navHeaders(headers), ip)).text());
+  const ua = headers["user-agent"] ?? CHROME;
+  const res = await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode({ ...cleanSignals(cfg), ua, wua: ua }, cfg) }, ip, headers);
   return res.headers.get("set-cookie").split(";")[0];
 }
 
@@ -479,6 +480,18 @@ test("shield: a spike turns on attack mode, which later wears off", async () => 
   assert.equal((await challenge(g, "198.51.100.4")).b, easy.bits[0]);
 });
 
+test("shield: a few busy addresses can't start attack mode", async () => {
+  const events = [];
+  const g = mk({ shield: { attackAt: 200 }, clientLimit: false, log: (e) => events.push(e.type) });
+  for (let i = 0; i < 300; i++) {
+    await get(g, "/", navHeaders(), `198.51.100.${i % 10}`);
+    await get(g, "/", navHeaders(), `2001:db8:1:${i.toString(16)}::1`);
+  }
+  assert.ok(!events.includes("attack"));
+  for (let i = 0; i < 100; i++) for (let j = 0; j < 2; j++) await get(g, "/", navHeaders(), `203.0.113.${i}`);
+  assert.ok(events.includes("attack"), "many addresses still do");
+});
+
 test("shield: excess new visitors are turned away, verified ones aren't", async (t) => {
   const g = mk({ shield: { maxNewPerSecond: 1 } });
   const cookie = await passCookie(g);
@@ -528,13 +541,27 @@ test("clientLimit: many passes from one address don't add up", async () => {
   const g = mk({ clientLimit: 60, passLimit: false, log: (e) => events.push(e.reasons[0]) });
   const cookies = [await passCookie(g), await passCookie(g)]; // 4 answered requests, weight 6
   let served = 0;
-  for (let i = 0; i < 100; i++) if ((await get(g, "/", navHeaders({ cookie: cookies[i % 2] }))) === null) served++;
-  assert.equal(served, 60 - 4 * 6);
+  for (let i = 0; i < 500; i++) if ((await get(g, "/", navHeaders({ cookie: cookies[i % 2] }))) === null) served++;
+  assert.equal(served, 60);
   assert.equal(events.filter((r) => r === "rate-limit:client").length, 1, "logged once, not per request");
   assert.ok(g.flooding(IP));
   assert.ok(g.flooding(`::ffff:${IP}`));
   assert.ok(!g.flooding("203.0.113.10"));
   assert.notEqual((await get(g, "/", navHeaders(), "203.0.113.10")).status, 429);
+});
+
+test("clientLimit: whoever has a pass isn't cut off by someone else at the same address", async () => {
+  const g = mk({ clientLimit: 40, passLimit: 10 });
+  const [mine, hog] = [await passCookie(g), await passCookie(g, IP, { "user-agent": CHROME.replace("Safari", "Safari ") })];
+  const page = async (cookie, ua = CHROME) => (await get(g, "/", navHeaders({ "user-agent": ua, ...(cookie && { cookie }) })))?.status ?? "served";
+  while (!g.flooding(IP)) await page();
+  assert.equal(await page(), 429, "no pass");
+  assert.equal(await page("abhi_pass=made.up"), 429, "a fake one");
+  const hogged = [];
+  for (let i = 0; i < 100; i++) hogged.push(await page(hog, CHROME.replace("Safari", "Safari ")));
+  assert.equal(hogged.filter((s) => s === "served").length, 10, "one busy pass has its own limit");
+  assert.equal(await page(mine), "served");
+  assert.equal(await g.api().fetch(new Request(ORIGIN + "/api/x", { headers: navHeaders({ cookie: mine }) }), { ip: IP }), null);
 });
 
 test("clientLimit: one request counts once across middlewares, and private addresses are exempt", async () => {
@@ -605,9 +632,9 @@ function fakeServer(options, guard = mk()) {
       server.emit("connection", socket);
       return socket;
     },
-    request(socket) {
+    request(socket, req = {}) {
       const res = new EventEmitter();
-      server.emit("request", { socket }, res);
+      server.emit("request", { socket, headers: {}, ...req }, res);
       return res;
     },
   };
@@ -676,6 +703,283 @@ test("harden: works on a real server, over TCP", async () => {
   } finally {
     server.close();
   }
+});
+
+test("harden: an IPv6 /48 can't take every slot by rotating /64s", (t) => {
+  t.after(() => server.emit("close"));
+  const { server, open } = fakeServer({ perClient: 2, maxConnections: 100 });
+  const alive = Array.from({ length: 40 }, (_, i) => open(`2001:db8:1:${i.toString(16)}::1`)).filter((s) => s.alive);
+  assert.equal(alive.length, 16);
+  assert.ok(open("2001:db8:2::1").alive, "the next /48 is someone else");
+  alive[0].destroy();
+  assert.ok(open("2001:db8:1:ff::1").alive, "a closed connection frees its slot");
+});
+
+test("harden: when full, a request that never finishes uploading makes room", (t) => {
+  t.after(() => server.emit("close"));
+  const { server, open, request } = fakeServer({ maxConnections: 3 });
+  const upload = { headers: { "content-length": "5000" } };
+  const [done, stuck, page] = [open("198.51.100.1"), open("198.51.100.2"), open("198.51.100.3")];
+  request(done, { ...upload, complete: true }); // sent in full, the app is still working on it
+  request(stuck, { ...upload, complete: false });
+  request(page);
+  const visitor = open("198.51.100.4");
+  assert.deepEqual([done, stuck, page, visitor].map((s) => s.alive), [true, false, true, true]);
+});
+
+test("harden: connections that never ask for anything count towards clientLimit", (t) => {
+  t.after(() => server.emit("close"));
+  const events = [];
+  const { server, open } = fakeServer({}, mk({ clientLimit: 8, log: (e) => events.push(e.reasons[0]) }));
+  const alive = Array.from({ length: 20 }, () => { const s = open(), ok = s.alive; s.destroy(); return ok; });
+  assert.equal(alive.filter(Boolean).length, 8 + 2, "and a few more, for whoever there has a pass");
+  assert.deepEqual(events, ["rate-limit:client"]);
+  assert.ok(open("198.51.100.1").alive);
+});
+
+test("harden: over HTTPS and HTTP/2, stalled readers go and slow responses stay", (t) => {
+  t.after(() => server.emit("close"));
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
+  const { server, open, request } = fakeServer({ headersMs: 2000, stalledMs: 4000 });
+  const secure = (socket) => {
+    const tls = Object.assign(new EventEmitter(), { remoteAddress: socket.remoteAddress, remotePort: socket.remotePort, writableLength: 0 });
+    server.emit("secureConnection", tls);
+    return tls;
+  };
+  const stream = (socket, writableLength) => {
+    const session = Object.assign(new EventEmitter(), { socket: secure(socket) });
+    server.emit("session", session);
+    const s = Object.assign(new EventEmitter(), { writableLength, endAfterHeaders: true });
+    session.emit("stream", s, {});
+    return s;
+  };
+  const sockets = [open(), open(), open(), open()], [https, h2stalled, h2slow, h2done] = sockets;
+  const tls = secure(https);
+  request(tls);
+  tls.writableLength = 500; // the raw socket underneath never shows it
+  stream(h2stalled, 500);
+  stream(h2slow, 0);
+  stream(h2done, 0).emit("close");
+  for (let i = 0; i < 20; i++) t.mock.timers.tick(1000);
+  assert.deepEqual(sockets.map((s) => s.alive), [false, false, true, false]);
+});
+
+test("harden: when full, HTTP/2 uploads that never finish and stalled readers make room", async () => {
+  const server = harden(createH2((req, res) => {
+    res.on("error", () => {});
+    if (req.method === "GET") return res.end("x".repeat(1000));
+    req.resume();
+    req.on("end", () => setTimeout(() => res.end("saved"), 200));
+  }), mk(), { maxConnections: 3 });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const sessions = [];
+  const join = (settings) => {
+    const s = connectH2(`http://127.0.0.1:${server.address().port}`, { settings });
+    s.on("error", () => {});
+    sessions.push(s);
+    return s;
+  };
+  const send = (session, headers, end = true) => {
+    const stream = session.request(headers, { endStream: false });
+    stream.on("error", () => {});
+    if (end) stream.end("x"); else stream.write("x");
+    return stream;
+  };
+  const read = async (stream) => { let body = ""; for await (const chunk of stream) body += chunk; return body.length; };
+  try {
+    const uploads = [join(), join()].map((s) => send(s, { ":method": "POST", ":path": "/" }, false));
+    await Promise.all(uploads.map((s) => once(s, "ready").then(() => new Promise((r) => setTimeout(r, 50)))));
+    const saved = read(send(join(), { ":method": "POST", ":path": "/" })); // sent in full
+    await new Promise((r) => setTimeout(r, 50));
+    for (let i = 0; i < 2; i++) assert.equal(await read(send(join(), { ":path": "/" })), 1000);
+    assert.equal(await saved, 5);
+    assert.ok(uploads[0].destroyed);
+  } finally {
+    for (const s of sessions) s.destroy();
+    server.close();
+  }
+});
+
+test("harden: when full, someone who stopped reading makes room", (t) => {
+  t.after(() => server.emit("close"));
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_000_000 });
+  const { server, open, request } = fakeServer({ maxConnections: 2 });
+  const [stalled, reading] = [open("198.51.100.1"), open("198.51.100.2")];
+  request(stalled);
+  request(reading);
+  stalled.writableLength = 500;
+  for (let i = 0; i < 10; i++) { reading.writableLength = 500 + (i % 2); t.mock.timers.tick(1000); }
+  assert.ok(stalled.alive, "there was room so far");
+  assert.ok(open("198.51.100.3").alive);
+  assert.deepEqual([stalled.alive, reading.alive], [false, true]);
+});
+
+test("HTTP/2: a client over clientLimit loses its connection", async () => {
+  const mw = mk({ clientLimit: 13, trustProxy: true }).node();
+  const server = createH2((req, res) => mw(req, res, (err) => res.end(err ? "error" : "content")));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const session = connectH2(`http://127.0.0.1:${server.address().port}`);
+  try {
+    const statuses = [];
+    for (let i = 0; i < 3; i++) {
+      const stream = session.request({ ":path": "/", ...navHeaders({ "x-forwarded-for": IP }) });
+      statuses.push((await once(stream, "response"))[0][":status"]);
+      stream.resume();
+    }
+    assert.deepEqual(statuses, [403, 403, 403]);
+    const last = session.request({ ":path": "/", ...navHeaders({ "x-forwarded-for": IP }) });
+    const closed = once(session, "close");
+    assert.equal((await once(last, "response"))[0][":status"], 429);
+    last.resume();
+    await closed;
+  } finally {
+    session.destroy();
+    server.close();
+  }
+});
+
+test("clientLimit: one flooding /64 doesn't lock out its neighbours, and stays cut off", async () => {
+  const g = mk({ clientLimit: 6, shield: { maxNewPerSecond: 1e9 } });
+  for (let i = 0; i < 50; i++) await get(g, "/", navHeaders(), "2001:db8:1:1::1");
+  assert.ok(g.flooding("2001:db8:1:1::1"));
+  assert.ok(!g.flooding("2001:db8:1:2::1"));
+  assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:2::1")).status, 403);
+});
+
+test("strike bans stop newcomers behind an address, not people who already have a pass", async () => {
+  const g = mk();
+  const cookie = await passCookie(g);
+  const ch = (await (await post(g, "/.abhi/challenge", {})).json()).challenge;
+  const { token } = await (await post(g, "/.abhi/verify", { t: ch.t, n: solveChallenge(ch), g: encode(cleanSignals(ch), ch) })).json();
+  const ready = await challenge(g);
+  for (let i = 0; i < 4; i++) await post(g, "/.abhi/verify", { t: (await challenge(g)).t, n: [], g: "" });
+
+  const call = (headers, options) => g.api(options).fetch(new Request(ORIGIN + "/api/x", { method: "POST", headers: navHeaders({ origin: ORIGIN, "sec-fetch-site": "same-origin", ...headers }) }), { ip: IP });
+  const verified = (headers) => g.isVerified(new Request(ORIGIN + "/", { headers: navHeaders(headers) }), { ip: IP });
+
+  assert.equal((await get(g, "/")).headers.get("x-abhi"), "blocked");
+  assert.equal((await post(g, "/.abhi/challenge", {})).status, 403, "no widget token");
+  const answer = { t: ready.t, n: solveChallenge(ready), g: encode(cleanSignals(ready), ready) };
+  assert.equal((await (await post(g, "/.abhi/verify", answer)).json()).r, "banned", "no new pass, even for a puzzle from before");
+  assert.equal((await call({})).status, 403);
+  assert.equal((await call({ "x-abhi-token": token }, { captcha: true })).status, 403);
+
+  assert.equal(await get(g, "/", navHeaders({ cookie })), null);
+  assert.equal(await call({ cookie }), null);
+  assert.equal(await call({ cookie, "x-abhi-token": token }, { captcha: true }), null);
+  assert.equal(await verified({ cookie }), true);
+
+  // A ban set by hand shuts out everyone, and lifting one works as documented.
+  await g.store.set(`ban:${IP}/32`, 1, 60_000);
+  assert.equal((await get(g, "/", navHeaders({ cookie }))).status, 403);
+  assert.equal((await call({ cookie })).status, 403);
+  assert.equal(await verified({ cookie }), false);
+  await g.store.set(`ban:${IP}/32`, 0, 1);
+  assert.equal((await get(g, "/")).headers.get("x-abhi"), "challenge");
+});
+
+test("one person springing the trap link doesn't lock out pass holders behind the same address", async () => {
+  const g = mk();
+  const cookie = await passCookie(g);
+  const trap = (await (await get(g, "/")).text()).match(/class="hp" href="([^"]+)"/)[1];
+  await get(g, trap);
+  assert.equal(await get(g, "/", navHeaders({ cookie })), null);
+  assert.equal((await get(g, "/")).headers.get("x-abhi"), "blocked");
+});
+
+test("flooding the memory store with junk answers can't lift bans", async () => {
+  const s = memoryStore({ maxKeys: 100 });
+  await s.set("ban:203.0.113.1/32", 1, 60_000);
+  for (let i = 0; i < 1000; i++) await s.add(`sp:${i}`, 60_000);
+  assert.equal(await s.get("ban:203.0.113.1/32"), 1);
+  assert.equal(await s.add("sp:999", 60_000), false, "the newest answers stay spent");
+});
+
+test("shield: visitors turned away and known bots cost the store nothing", async (t) => {
+  const calls = [];
+  const memory = memoryStore();
+  const store = Object.fromEntries(["get", "set", "add", "incr"].map((op) => [op, (...args) => (calls.push(op), memory[op](...args))]));
+  const g = mk({ store, shield: { maxNewPerSecond: 1 } });
+  t.mock.method(Date, "now", () => 2_000_000_000_000);
+  await challenge(g, "198.51.100.1");
+  calls.length = 0;
+  for (let i = 2; i < 50; i++) assert.equal((await get(g, "/", navHeaders(), `198.51.100.${i}`)).status, 503);
+  assert.equal((await post(g, "/.abhi/challenge", {}, "198.51.100.60")).status, 503);
+  assert.equal((await get(g, "/", { "user-agent": "curl/8.0" })).status, 403);
+  assert.deepEqual(calls, []);
+});
+
+test("junk answers, and scripts without a pass during a flood, cost the store nothing", async (t) => {
+  let calls = 0;
+  const memory = memoryStore();
+  const store = Object.fromEntries(["get", "set", "add", "incr"].map((op) => [op, (...args) => (calls++, memory[op](...args))]));
+  const g = mk({ store, shield: { maxNewPerSecond: 5 } });
+  t.mock.method(Date, "now", () => 2_000_000_000_000);
+  assert.equal((await post(g, "/.abhi/verify", { t: "made.up" })).status, 400);
+  assert.equal(calls, 0);
+  const script = async (ip) => (await get(g, "/api", navHeaders({ "sec-fetch-dest": "empty" }), ip)).status;
+  await store.set("ban:198.51.100.1/32", 1, 60_000);
+  assert.equal(await script("198.51.100.1"), 403, "bans are looked up on a normal day");
+  for (let i = 0; i < 10; i++) await script(`203.0.113.${i}`);
+  calls = 0;
+  for (let i = 0; i < 10; i++) assert.equal(await script(`203.0.113.${i}`), 401);
+  assert.equal(calls, 0);
+});
+
+test("junk answers are limited per client", async () => {
+  const g = mk({ clientLimit: false });
+  const statuses = [];
+  for (let i = 0; i < 100; i++) statuses.push((await post(g, "/.abhi/verify", { t: "made.up" })).status);
+  assert.deepEqual([statuses[0], statuses.at(-1)], [400, 429]);
+});
+
+test("shield: raising rateLimit.challenges makes room in line for a crowd behind one address", async (t) => {
+  let now = 2_000_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const admitted = async (challenges) => {
+    const g = mk({ rateLimit: { challenges }, shield: { maxNewPerSecond: 10 }, clientLimit: false });
+    for (let i = 0; i < 10; i++) await challenge(g, `198.51.100.${i}`);
+    const cookie = (await get(g, "/")).headers.get("set-cookie").split(";")[0];
+    now += 6000;
+    for (let i = 0; i < 10; i++) await challenge(g, `198.51.100.${i}`);
+    let n = 0;
+    for (let i = 0; i < 60; i++) if ((await get(g, "/", navHeaders({ cookie }))).status === 403) n++;
+    return n;
+  };
+  assert.equal(await admitted(40), 10);
+  assert.equal(await admitted(200), 50);
+});
+
+test("a store that stops answering fails the request instead of collecting them", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const never = () => new Promise(() => {});
+  const g = mk({ store: { get: never, set: never, add: never, incr: never } });
+  const answer = assert.rejects(get(g, "/"), /store/);
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(2000);
+  await answer;
+});
+
+test("an answer that never finishes arriving is given up on", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const g = mk();
+  let cancelled = false;
+  const body = new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode("{")), cancel() { cancelled = true; } });
+  const answer = g.fetch(new Request(ORIGIN + "/.abhi/verify", { method: "POST", body, duplex: "half", headers: navHeaders({ origin: ORIGIN, "sec-fetch-site": "same-origin" }) }), { ip: IP });
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(10_000);
+  assert.equal((await answer).status, 400);
+  assert.ok(cancelled);
+});
+
+test("a log function that fails later doesn't take the process down", async (t) => {
+  let unhandled = 0;
+  const count = () => unhandled++;
+  process.on("unhandledRejection", count);
+  t.after(() => process.off("unhandledRejection", count));
+  await get(mk({ log: async () => { throw new Error("log server down"); } }), "/");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(unhandled, 0);
 });
 
 const GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
@@ -776,7 +1080,8 @@ test("api() created per request still shares one limit", async () => {
 
 const PASSWORD = "correct horse battery";
 const basic = (password) => ({ authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}` });
-const panelPage = (g, headers = basic(PASSWORD), origin = ORIGIN) =>
+const SECURE = "https://example.com";
+const panelPage = (g, headers = basic(PASSWORD), origin = SECURE) =>
   g.fetch(new Request(origin + "/.abhi/panel", { headers: navHeaders(headers) }), { ip: IP });
 
 test("panel: off unless configured, and behind its password over HTTPS only", async () => {
@@ -805,7 +1110,7 @@ test("panel: request data is escaped", async () => {
   assert.match(html, /ua:tool:tool/);
   assert.match(html, /&lt;img src=x/);
   assert.doesNotMatch(html, /<img|<script(?! nonce=)/);
-  const searched = await (await g.fetch(new Request(ORIGIN + '/.abhi/panel?view=activity&q="><script>', { headers: navHeaders(basic(PASSWORD)) }), { ip: IP })).text();
+  const searched = await (await g.fetch(new Request(SECURE + '/.abhi/panel?view=activity&q="><script>', { headers: navHeaders(basic(PASSWORD)) }), { ip: IP })).text();
   assert.match(searched, /value="&quot;&gt;&lt;script&gt;"/);
   assert.doesNotMatch(searched, /<script(?! nonce=)|curl\/8/, "escaped, and rows that don't match are left out");
 });

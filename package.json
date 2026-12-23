@@ -1,6 +1,6 @@
 {
   "name": "@astrine-works/abhi",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Memory-hard proof-of-work bot protection: an invisible checking screen and a form captcha that block crawlers, web-filter classifiers, headless browsers and scrapers.",
   "type": "module",
   "main": "./src/server/index.js",
@@ -19,9 +19,10 @@
     "build": "bun scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
     "flood": "node scripts/flood.mjs",
-    "demo": "node examples/node-server.mjs"
+    "demo": "node examples/node-server.mjs",
+    "prepublishOnly": "npm test"
   },
-  "engines": { "node": ">=18" },
+  "engines": { "node": ">=20" },
   "keywords": ["captcha", "proof-of-work", "bot-protection", "scrypt", "anti-bot", "crawler", "scraper"],
   "license": "MIT"
 }

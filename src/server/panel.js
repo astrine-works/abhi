@@ -28,7 +28,10 @@ export function createPanel(input) {
     /** Resolves to null when the request carries the password, else the answer. `attempt` counts a guess. */
     async deny(ctx, attempt) {
       // Basic auth sends the password with every request.
-      if (!ctx.secure) return text(403, "the abhi panel needs HTTPS");
+      // Plain HTTP is for this machine only: a localhost name, a loopback address, and no proxy serving someone else.
+      const proxied = ["x-forwarded-for", "x-forwarded-proto", "forwarded"].some((h) => ctx.headers.get(h));
+      const remote = !!ctx.ip && ctx.ip !== "::1" && !ctx.ip.startsWith("127.");
+      if (!ctx.https && (!ctx.secure || proxied || remote)) return text(403, "the abhi panel needs HTTPS");
       const challenge = () => text(401, "password required", { "www-authenticate": 'Basic realm="abhi panel", charset="UTF-8"' });
       const [scheme, encoded] = (ctx.headers.get("authorization") || "").split(" ");
       if (!/^basic$/i.test(scheme) || !encoded) return challenge();

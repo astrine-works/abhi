@@ -35,12 +35,12 @@ import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./i
 import { renderChallenge } from "./page.js";
 import { createBlocked } from "./blocked.js";
 import { createShield } from "./shield.js";
-import { createClientLimit } from "./flood.js";
+import { createClientLimit, siteOf } from "./flood.js";
 import { createStats } from "./stats.js";
 import { createPanel } from "./panel.js";
 import { Reply, toResponse } from "./reply.js";
 import { parseUA, requestRisk, signalRisk } from "./risk.js";
-import { memoryStore } from "./store.js";
+import { memoryStore, withDeadline } from "./store.js";
 import { leadingZeroBits, powInput } from "../shared/pow.js";
 import { decodeSignals } from "./signals.js";
 import { createFilterTracker } from "../shared/filters.js";
@@ -50,11 +50,19 @@ export { classifyUA, UA_SIGNATURES, FILTER_NETWORKS } from "./bots.js";
 export { parseUA } from "./risk.js";
 export { FILTER_EXTENSIONS, detectFilterExtensions, createFilterTracker } from "../shared/filters.js";
 
+const BOT_ACTIONS = ["allow", "block", "challenge", "verify"];
+const NETWORK_ACTIONS = ["allow", "block", "risky"];
 const BOT_CATEGORIES = ["filter", "scanner", "ai", "seo", "search", "preview", "tool", "headless", "generic"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const MAX_PROVING = 64; // answers being checked at once; one takes ~16 scrypts
 const BODY_MS = 10_000; // to send an answer
+const STORE_MS = 2000; // for a shared store to answer
 const REFUSED_WEIGHT = 6; // towards clientLimit. Browsers rarely get refused, floods always do.
+// ".." next to an encoded slash: a parser leaves it alone, but a proxy or file server may decode and resolve it.
+const HIDDEN_DOTS = /(?:%2f|%5c)(?:\.|%2e){2}(?=$|\/|%2f|%5c)|\/(?:\.|%2e){2}(?:%2f|%5c)/i;
+// Value of a `ban:` key that abhi sets itself (strikes, trap link). Visitors with a pass are spared, because
+// a crowd can share one address. Any other value, such as a ban set by hand, is total.
+const SHARED_BAN = 2;
 const tierFor = (score) => (score >= 40 ? 2 : score >= 20 ? 1 : 0);
 
 const DEFAULTS = {
@@ -78,18 +86,22 @@ const DEFAULTS = {
   brand: true,
 };
 
-export function abhi(options = {}) {
+// `{ strikes: env.X && +env.X }` must not replace a default with nothing.
+const defined = (o = {}) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+
+export function abhi(input = {}) {
+  const options = defined(input);
   const cfg = {
     ...DEFAULTS,
     ...options,
-    pow: { ...DEFAULTS.pow, ...options.pow },
-    thresholds: { ...DEFAULTS.thresholds, ...options.thresholds },
-    networks: { ...DEFAULTS.networks, ...options.networks },
-    rateLimit: { ...DEFAULTS.rateLimit, ...options.rateLimit },
+    pow: { ...DEFAULTS.pow, ...defined(options.pow) },
+    thresholds: { ...DEFAULTS.thresholds, ...defined(options.thresholds) },
+    networks: { ...DEFAULTS.networks, ...defined(options.networks) },
+    rateLimit: { ...DEFAULTS.rateLimit, ...defined(options.rateLimit) },
   };
   cfg.bots = Object.fromEntries(BOT_CATEGORIES.map((c) => [c, "block"]));
   if (options.allowSearchEngines ?? DEFAULTS.allowSearchEngines) cfg.bots.search = "verify";
-  Object.assign(cfg.bots, options.bots);
+  Object.assign(cfg.bots, defined(options.bots));
   validate(cfg);
 
   let secret = options.secret;
@@ -98,7 +110,7 @@ export function abhi(options = {}) {
     console.warn("[abhi] no `secret` set: using a random one. Tokens won't survive restarts or work across instances.");
   }
   const keyP = importHmacKey(secret);
-  const store = cfg.store || memoryStore();
+  const store = cfg.store ? withDeadline(cfg.store, STORE_MS) : memoryStore();
   const prefix = cfg.prefix.replace(/\/+$/, "");
   const ranges = buildRanges(cfg.ranges);
   const log = typeof cfg.log === "function" ? cfg.log : null;
@@ -109,8 +121,20 @@ export function abhi(options = {}) {
   const requests = cfg.clientLimit ? createClientLimit(cfg.clientLimit) : null;
   // One check loads the script plus a worker per core, all cached afterwards.
   const files = createClientLimit(cfg.rateLimit.challenges * 10);
-  // How often one client's ticket works, so a few patient bots can't hold the lane.
-  const tickets = createClientLimit(10);
+  // How often one client's ticket works, so a few patient bots can't hold the
+  // lane. Follows `challenges`, which gets raised for crowds behind one address.
+  const tickets = createClientLimit(Math.max(10, cfg.rateLimit.challenges / 4));
+  // An address over `clientLimit` can still use the passes it has. All of them
+  // together get `clientLimit` a minute, counted from the start, so that
+  // collecting passes buys nothing. (- 1: checked first, counted once served.)
+  const members = createClientLimit(cfg.clientLimit - 1);
+  // While over: requests per pass, and new connections to send them over.
+  const passes = createClientLimit(cfg.passLimit === false ? Infinity : cfg.passLimit);
+  const late = createClientLimit(cfg.clientLimit / 4);
+  // Answers per client before the store is asked. Loose enough to never refuse
+  // what `rateLimit` allows: its windows can overlap ours by one more, and it
+  // gives a /48 10 times the room instead of 8.
+  const answers = createClientLimit(1.25 * cfg.rateLimit.verifies * (Math.ceil(60_000 / cfg.rateLimit.windowMs) + 1));
   const waitCookie = `${cfg.cookie}_wait`;
   const panel = createPanel(cfg.panel);
   const stats = panel ? createStats() : null;
@@ -118,7 +142,12 @@ export function abhi(options = {}) {
   let warnedNoIP = false, warnedProxy = false;
   let proving = 0;
 
-  const banned = async (ctx) => !!ctx.client && !!(await store.get(`ban:${ctx.client}`));
+  // Strikes only shut out visitors without a `pass`: a crowd can share one
+  // address, and any of them could collect strikes for all.
+  const banned = async (ctx, pass) => {
+    const ban = ctx.client && (await store.get(`ban:${ctx.client}`));
+    return !!ban && !(ban === SHARED_BAN && pass);
+  };
   const overLimit = async (ctx, bucket, limit, windowMs = cfg.rateLimit.windowMs) => {
     if (!ctx.client) return false;
     if ((await store.incr(`${bucket}:${ctx.client}`, windowMs)) > limit) return true;
@@ -137,20 +166,42 @@ export function abhi(options = {}) {
 
   // The outermost check. Counts a request once, however many middlewares it meets.
   const counted = new WeakSet();
-  function flooded(request, ip, toCtx) {
+  function flooded(request, ip, cookies, toCtx) {
     if (counted.has(request)) return false;
     counted.add(request);
-    return charge(ip, 1, toCtx);
+    return charge(ip, 1, toCtx) && refused(ip, cookies, toCtx);
+  }
+
+  // Over `clientLimit`, but maybe because of someone else at that address. Only
+  // now is a pass worth checking before anything else.
+  async function refused(ip, cookies, toCtx) {
+    if (!cookies?.includes(`${cfg.cookie}=`) || members.over(ip)) return true;
+    const pass = await passId(await keyP, toCtx());
+    return !pass || passes.hit(pass) > 0;
+  }
+
+  // Once per request again. What `passLimit` refuses doesn't count: one busy
+  // pass must not use up what the address has for all of them.
+  const served = new WeakSet();
+  function countServed(request, ctx) {
+    if (!requests || !ctx.passed || served.has(request)) return;
+    served.add(request);
+    members.hit(ctx.ip);
+  }
+
+  // Did this visitor wait in line? Ask once per request: it uses up the ticket.
+  async function hasWaited(ctx, key) {
+    const now = Date.now();
+    const ticket = await open(key, "que", readCookie(ctx.headers.get("cookie"), waitCookie));
+    return !!ticket && ticket.c === ctx.client && ticket.from <= now && now < ticket.to && !tickets.hit(ctx.ip);
   }
 
   // Count a visitor without a pass towards the site-wide shield. Resolves to
   // the answer for those who have to wait, else null.
-  async function shedding(ctx, key) {
+  async function shedding(ctx, key, waited) {
     if (!shield) return null;
     const now = Date.now();
-    const ticket = await open(key, "que", readCookie(ctx.headers.get("cookie"), waitCookie));
-    const waited = !!ticket && ticket.c === ctx.client && ticket.from <= now && now < ticket.to && !tickets.hit(ctx.ip);
-    const { shed, started } = await shield.arrive(waited);
+    const { shed, started } = await shield.arrive(waited, isPrivateIP(ctx.ip) ? null : ctx.site || ctx.client);
     if (started) emit("attack", ctx, { reasons: ["shield:attack-mode"] });
     if (!shed) return null;
     // Jitter keeps the retries from arriving all at once.
@@ -164,7 +215,7 @@ export function abhi(options = {}) {
     const event = { type, ip: ctx.ip, ua: ctx.headers.get("user-agent") || "", path: ctx.url.pathname, ...extra };
     stats?.add(event);
     try {
-      log?.(event);
+      log?.(event)?.catch?.(() => {}); // an async one may fail later, which would end a Node process
     } catch {}
   };
 
@@ -181,18 +232,37 @@ export function abhi(options = {}) {
     if (path === prefix || path.startsWith(prefix + "/")) return endpoint(ctx, key, path.slice(prefix.length));
     // A path the URL parser rewrote ("/admin/../open") routes differently in the
     // app than it reads here, so it never qualifies for an exemption.
-    if (!ctx.rewritten) {
+    if (!ctx.rewritten && !HIDDEN_DOTS.test(path)) {
       if (blocked.exemptPath && path === blocked.exemptPath) return null;
-      if (cfg.protect && !(await cfg.protect(ctx))) return null;
+      if (cfg.protect && !(await cfg.protect(ctx)) && (await exemptPlainly(ctx))) return null;
     }
 
-    if (await banned(ctx)) {
+    // From here to the ban check nothing asks the store, so that the bulk of a
+    // flood costs it nothing.
+    const risk = requestRisk(ctx, rcfg);
+    if (risk.verdict === "block") {
+      const id = b64u(randomBytes(6));
+      emit("block", ctx, { reasons: risk.reasons, id });
+      return deny(ctx, risk.bot ? `bot:${risk.bot.name}` : "blocked", id);
+    }
+    // Already verified?
+    const pass = risk.verdict === "challenge" ? await passId(key, ctx) : null;
+    const newcomer = risk.verdict === "challenge" && !pass && ctx.navigation;
+    // The checking page refuses to be framed, so another site framing it can
+    // only be burning this visitor's rate limit.
+    if (newcomer && /^i?frame$/.test(ctx.headers.get("sec-fetch-dest")) && ctx.headers.get("sec-fetch-site") === "cross-site") {
+      return new Reply(null, { status: 403 });
+    }
+    const waited = newcomer && !!shield && (await hasWaited(ctx, key));
+    if (newcomer && shield?.full(waited)) return shedding(ctx, key, waited);
+
+    const script = risk.verdict === "challenge" && !pass && !ctx.navigation;
+    if (!(script && shield?.scriptsFlooding()) && await banned(ctx, pass)) {
       const id = b64u(randomBytes(6));
       emit("block", ctx, { reasons: ["banned"], id });
       return deny(ctx, "banned", id);
     }
 
-    const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "allow") {
       emit("allow", ctx, { reasons: risk.reasons });
       return null;
@@ -211,14 +281,7 @@ export function abhi(options = {}) {
       emit("block", ctx, { reasons: [...risk.reasons, "rdns:failed"], id });
       return deny(ctx, "unverified-crawler", id);
     }
-    if (risk.verdict === "block") {
-      const id = b64u(randomBytes(6));
-      emit("block", ctx, { reasons: risk.reasons, id });
-      return deny(ctx, risk.bot ? `bot:${risk.bot.name}` : "blocked", id);
-    }
 
-    // Already verified?
-    const pass = await passId(key, ctx);
     if (pass) {
       // One solved puzzle must not buy unlimited requests.
       if (cfg.passLimit && (await store.incr(`pb:${pass}`, 60_000)) > cfg.passLimit) {
@@ -228,20 +291,15 @@ export function abhi(options = {}) {
       return null;
     }
 
-    if (!ctx.navigation) {
+    if (script) {
       emit("challenge", ctx, { reasons: ["non-navigation"], score: risk.score });
       return json(401, { error: "abhi_required", challenge: `${prefix}` }, { "x-abhi": "challenge" });
-    }
-    // The checking page refuses to be framed, so another site framing it can
-    // only be burning this visitor's rate limit.
-    if (/^i?frame$/.test(ctx.headers.get("sec-fetch-dest")) && ctx.headers.get("sec-fetch-site") === "cross-site") {
-      return new Reply(null, { status: 403 });
     }
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) {
       emit("block", ctx, { reasons: ["rate-limit:challenge"] });
       return tooMany();
     }
-    const wait = await shedding(ctx, key);
+    const wait = await shedding(ctx, key, waited);
     if (wait) return wait;
 
     const tier = tierFor(risk.score);
@@ -258,6 +316,20 @@ export function abhi(options = {}) {
     });
   }
 
+  // Routers and proxies decode "%6D" and merge "//" before they match, so an
+  // exemption has to hold for the plain spelling of a path too.
+  async function exemptPlainly(ctx) {
+    const path = ctx.url.pathname;
+    const plain = path.replace(/%([0-9a-f]{2})/gi, (escaped, hex) => {
+      const c = String.fromCharCode(parseInt(hex, 16));
+      return /[\w.~-]/.test(c) ? c : escaped;
+    }).replace(/\/{2,}/g, "/");
+    if (plain === path) return true;
+    const url = new URL(ctx.url);
+    url.pathname = plain;
+    return !(await cfg.protect({ ...ctx, url }));
+  }
+
   // ------------------------------------------------------------ endpoints
   async function endpoint(ctx, key, sub) {
     const isBlockedPage = sub === "/blocked" || sub.startsWith("/blocked/");
@@ -272,19 +344,20 @@ export function abhi(options = {}) {
       // The path is signed per client, so another site can't get its visitors
       // banned by pointing an <img> or a redirect at it.
       if (ctx.client && !isPrivateIP(ctx.ip) && constantTimeEqual(sub.slice(3), await trapId(key, ctx))) {
-        await store.set(`ban:${ctx.client}`, 1, cfg.banMs);
+        // Never replaces a ban that's there already: it may be a total one.
+        if (!(await banned(ctx))) await store.set(`ban:${ctx.client}`, SHARED_BAN, cfg.banMs);
         emit("ban", ctx, { reasons: ["honeypot"] });
       }
       return new Reply("not found", { status: 404, headers: { "content-type": "text/plain", "x-robots-tag": "noindex" } });
     }
     if (sub === "/challenge" && ctx.method === "POST") return widgetChallenge(ctx, key);
     if (sub === "/verify" && ctx.method === "POST") return verify(ctx, key);
-    if (panel && sub === "/panel" && ctx.method === "GET") return showPanel(ctx);
+    if (panel && sub === "/panel" && ctx.method === "GET") return showPanel(ctx, key);
     return new Reply("not found", { status: 404, headers: { "content-type": "text/plain" } });
   }
 
-  async function showPanel(ctx) {
-    if (await banned(ctx)) return json(403, { error: "abhi_blocked" });
+  async function showPanel(ctx, key) {
+    if (await banned(ctx, await passId(key, ctx))) return json(403, { error: "abhi_blocked" });
     const refused = await panel.deny(ctx, async () => {
       const over = await overLimit(ctx, "pa", 120, 60_000);
       if (over) emit("block", ctx, { reasons: ["rate-limit:panel"] });
@@ -301,11 +374,13 @@ export function abhi(options = {}) {
 
   async function widgetChallenge(ctx, key) {
     if (!sameOrigin(ctx)) return json(403, { ok: false, r: "cross-origin" });
-    if (await banned(ctx)) return json(403, { ok: false, r: "banned" });
     const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "block" || risk.verdict === "verify") return json(403, { ok: false, r: "blocked" });
+    const waited = !!shield && (await hasWaited(ctx, key));
+    if (shield?.full(waited)) return shedding(ctx, key, waited);
+    if (await banned(ctx)) return json(403, { ok: false, r: "banned" });
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
-    const wait = await shedding(ctx, key);
+    const wait = await shedding(ctx, key, waited);
     if (wait) return wait;
     const ch = await issueChallenge(key, ctx, tierFor(risk.score), risk.score, 0, "widget");
     return json(200, { ok: true, challenge: ch.client }, { "cache-control": "no-store" });
@@ -314,8 +389,7 @@ export function abhi(options = {}) {
   async function verify(ctx, key) {
     const t0 = Date.now();
     if (!sameOrigin(ctx)) return json(403, { ok: false, r: "cross-origin" });
-    if (await overLimit(ctx, "rv", cfg.rateLimit.verifies)) return tooMany();
-    if (await banned(ctx)) return json(403, { ok: false, r: "banned", to: blocked.url(b64u(randomBytes(6)), "ban") });
+    if (ctx.ip && answers.hit(ctx.ip)) return tooMany();
 
     let body;
     try {
@@ -327,6 +401,9 @@ export function abhi(options = {}) {
     const ch = await open(key, "chl", body && body.t);
     if (!ch) return fail(ctx, 400, "bad-challenge");
     if (!(await bindingMatches(ch.nk, ch.uh, ctx))) return fail(ctx, 403, "binding");
+    // Junk stops above, without costing the store anything.
+    if (await overLimit(ctx, "rv", cfg.rateLimit.verifies)) return tooMany();
+    if (await banned(ctx)) return json(403, { ok: false, r: "banned", to: blocked.url(b64u(randomBytes(6)), "ban") });
     if (ch.e < t0) return renew(ctx, key, ch);
     // Before the challenge is spent: the browser sends the same answer again.
     if (proving >= MAX_PROVING) return busy(ctx, 1);
@@ -403,8 +480,9 @@ export function abhi(options = {}) {
     emit("fail", ctx, { reasons: [r, ...reasons], score, id });
     if (strike && ctx.client) {
       const s = await store.incr(`st:${ctx.client}`, cfg.banMs);
-      if (s >= cfg.strikes && !isPrivateIP(ctx.ip)) {
-        await store.set(`ban:${ctx.client}`, 1, cfg.banMs);
+      // Never replaces a ban that's there already: it may be a total one.
+      if (s >= cfg.strikes && !isPrivateIP(ctx.ip) && !(await banned(ctx))) {
+        await store.set(`ban:${ctx.client}`, SHARED_BAN, cfg.banMs);
         emit("ban", ctx, { reasons: ["strikes"] });
       }
     }
@@ -452,7 +530,8 @@ export function abhi(options = {}) {
   // The signature of a valid pass cookie (a stable id for that pass), else null.
   async function passId(key, ctx) {
     const tok = readCookie(ctx.headers.get("cookie"), cfg.cookie);
-    return tok && (await checkToken(key, tok, ctx)) ? tok.slice(tok.indexOf(".") + 1) : null;
+    ctx.passed = !!tok && (await checkToken(key, tok, ctx));
+    return ctx.passed ? tok.slice(tok.indexOf(".") + 1) : null;
   }
 
   async function checkToken(key, str, ctx) {
@@ -500,9 +579,11 @@ export function abhi(options = {}) {
       emit("block", ctx, { reasons: [`api:${error}`] });
       return json(status, { error: `abhi_${error}` }, headers);
     };
-    if (await banned(ctx)) return refuse(403, "blocked");
+    const pass = await passId(key, ctx);
+    if (await banned(ctx, pass)) return refuse(403, "blocked");
     const risk = requestRisk(ctx, rcfg);
-    if (risk.verdict === "allow") return null;
+    // An allow by User-Agent alone lets a bot read pages, not post to your API.
+    if (risk.verdict === "allow" && !risk.claimed) return null;
     if (risk.verdict === "block") return refuse(403, "blocked");
     if (await overLimit(ctx, bucket, limit, windowMs)) {
       return refuse(429, "rate_limited", { "retry-after": String(Math.ceil(windowMs / 1000)) });
@@ -515,20 +596,28 @@ export function abhi(options = {}) {
       const ok = !!t && (await bindingMatches(t.nk, t.uh, ctx)) && (await guard.validate(token)).ok;
       return ok ? null : refuse(403, "captcha_required");
     }
-    return (await passId(key, ctx)) ? null : refuse(401, "required", { "x-abhi": "challenge" });
+    return pass ? null : refuse(401, "required", { "x-abhi": "challenge" });
   }
 
   // ------------------------------------------------------------- adapters
   async function readCapped(request, max) {
     if (+request.headers.get("content-length") > max) throw new Error("too large");
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of request.body || []) {
-      size += chunk.length;
-      if (size > max) throw new Error("too large"); // leaving the loop cancels the stream
-      chunks.push(chunk);
+    if (!request.body) return "";
+    const chunks = [], reader = request.body.getReader();
+    let size = 0, slow = false;
+    const timer = setTimeout(() => { slow = true; reader.cancel().catch(() => {}); }, BODY_MS); // ends the read below
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (slow) throw new Error("too slow");
+        if (done) return await new Blob(chunks).text();
+        size += value.length;
+        if (size > max) { reader.cancel().catch(() => {}); throw new Error("too large"); }
+        chunks.push(value);
+      }
+    } finally {
+      clearTimeout(timer);
     }
-    return new Blob(chunks).text();
   }
 
   const requestIP = (request, info = {}) => info.ip || clientIP(request.headers, info.remoteAddress, cfg.trustProxy);
@@ -543,9 +632,10 @@ export function abhi(options = {}) {
   function webHandler(check) {
     return async (request, info) => {
       const ip = requestIP(request, info), toCtx = () => fromRequest(request, info);
-      if (flooded(request, ip, toCtx)) return tooMany().toResponse();
-      const reply = await check(toCtx());
+      if (await flooded(request, ip, request.headers.get("cookie"), toCtx)) return tooMany().toResponse();
+      const ctx = toCtx(), reply = await check(ctx);
       if (reply) charge(ip, REFUSED_WEIGHT - 1, toCtx);
+      else countServed(request, ctx);
       return toResponse(reply);
     };
   }
@@ -568,8 +658,7 @@ export function abhi(options = {}) {
       console.warn("[abhi] requests come through a proxy, so all visitors share its address and its rate limits. Set `trustProxy`.");
     }
     const client = base.ip && clientKey(base.ip);
-    // IPv6 only: the /48 around the client's /64.
-    const site = client && client.endsWith("/64") ? networkKey(base.ip, "subnet") : null;
+    const site = client ? siteOf(base.ip, client) : null;
     return { ...base, client, site, https, secure, navigation };
   }
 
@@ -578,15 +667,19 @@ export function abhi(options = {}) {
       try {
         // Answered before anything is parsed, and the connection goes too.
         const ip = nodeIP(req), toCtx = () => fromNode(req);
-        if (flooded(req, ip, toCtx)) {
-          res.writeHead(429, { "retry-after": "60", "content-length": "0", connection: "close" });
-          return res.end();
+        if (await flooded(req, ip, req.headers.cookie, toCtx)) {
+          const session = req.stream?.session; // HTTP/2, which has no such header
+          res.writeHead(429, { "retry-after": "60", "content-length": "0", ...(!session && { connection: "close" }) });
+          res.end();
+          session?.close();
+          return;
         }
-        const reply = await check(toCtx());
+        const ctx = toCtx(), reply = await check(ctx);
         if (reply) {
           charge(ip, REFUSED_WEIGHT - 1, toCtx);
           return await sendNode(res, reply);
         }
+        countServed(req, ctx);
       } catch (err) {
         if (next) return next(err);
         res.statusCode = 500;
@@ -599,14 +692,23 @@ export function abhi(options = {}) {
 
   const guard = {
     config: cfg,
-    store,
+    store: cfg.store || store,
     /** Counts of web-filter extensions seen by this instance, or null without `detectFilters`. */
     filterStats: () => (filters ? filters.summary() : null),
     /** Load the custom blocked page now (so a bad path fails at boot, not on the first block). */
     preload: () => blocked.preload(),
     handle: async (ctx) => toResponse(await handle(ctx)),
-    /** Is this address over `clientLimit` right now? Synchronous; used to drop connections. */
+    /** Is this address over `clientLimit` right now? Synchronous. */
     flooding: (ip) => !!requests && requests.over(strip(ip)) && !isPrivateIP(ip),
+    /**
+     * For `harden`: count a new connection as a request, since a TLS handshake
+     * costs us more than most of those. True: drop it. We can't see a pass yet,
+     * so an address over its limit gets a few more, for whoever there has one.
+     */
+    connecting(ip) {
+      ip = strip(ip);
+      return charge(ip, 1, () => ({ ip, headers: new Headers(), url: { pathname: "" } })) && late.hit(ip) > 0;
+    },
     /** Web-standard handler. Resolves to a Response to send, or null to let the request through. */
     fetch: webHandler(handle),
     /** Node / Express / Connect middleware. */
@@ -643,7 +745,8 @@ export function abhi(options = {}) {
     async isVerified(request, info) {
       const key = await keyP;
       const ctx = typeof request.headers.get === "function" ? fromRequest(request, info) : fromNode(request);
-      return !(await banned(ctx)) && !!(await passId(key, ctx));
+      const pass = await passId(key, ctx);
+      return !!pass && !(await banned(ctx, pass));
     },
   };
 
@@ -706,6 +809,22 @@ function validate(cfg) {
   if (cfg.secret !== undefined && String(cfg.secret).length < 16) throw new Error("abhi: secret must be at least 16 characters");
   if (!(cfg.passLimit === false || cfg.passLimit >= 0)) throw new Error("abhi: passLimit must be a number of requests per minute, or false");
   if (!(cfg.clientLimit === false || cfg.clientLimit >= 1)) throw new Error("abhi: clientLimit must be a number of requests per minute, or false");
+  // "false" from an environment variable is truthy, and would let anyone write their own address.
+  const t = cfg.trustProxy;
+  if (!(t === false || t === true || t === "cloudflare" || (Number.isInteger(t) && t >= 0))) throw new Error('abhi: trustProxy must be false, true, a number of proxies or "cloudflare"');
+  const known = (name, object, keys) => {
+    for (const k of Object.keys(object)) if (!keys.includes(k)) throw new Error(`abhi: unknown ${name}.${k}`);
+  };
+  known("bots", cfg.bots, BOT_CATEGORIES);
+  known("networks", cfg.networks, Object.keys(DEFAULTS.networks));
+  known("ranges", cfg.ranges || {}, Object.keys(DEFAULTS.networks));
+  known("thresholds", cfg.thresholds, Object.keys(DEFAULTS.thresholds));
+  known("rateLimit", cfg.rateLimit, Object.keys(DEFAULTS.rateLimit));
+  for (const [k, v] of Object.entries(cfg.bots)) if (!BOT_ACTIONS.includes(v)) throw new Error(`abhi: bots.${k} must be one of ${BOT_ACTIONS.join(", ")}`);
+  for (const [k, v] of Object.entries(cfg.networks)) if (!NETWORK_ACTIONS.includes(v)) throw new Error(`abhi: networks.${k} must be one of ${NETWORK_ACTIONS.join(", ")}`);
+  // NaN compares false to everything: a threshold of NaN never blocks.
+  const numbers = { ...cfg.thresholds, strikes: cfg.strikes, banMs: cfg.banMs, tokenTTL: cfg.tokenTTL, ...cfg.rateLimit };
+  for (const [k, v] of Object.entries(numbers)) if (!(typeof v === "number" && v >= 0)) throw new Error(`abhi: ${k} must be a number >= 0`);
 }
 
 function buildRanges(user = {}) {

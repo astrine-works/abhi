@@ -8,9 +8,10 @@
 // Scores add up; `block` short-circuits. Each finding is recorded as a short
 // reason string so decisions are explainable in logs.
 
-import { classifyUA } from "./bots.js";
+import { classifyUA, MAX_UA } from "./bots.js";
 
 export function parseUA(ua = "") {
+  ua = ua.slice(0, MAX_UA);
   const r = { engine: "?", browser: "?", os: "?", mobile: false, major: 0, webview: false };
   if (/iphone|ipad|ipod/i.test(ua)) r.os = "ios";
   else if (/android/i.test(ua)) r.os = "android";
@@ -21,7 +22,8 @@ export function parseUA(ua = "") {
   r.mobile = /mobile|iphone|ipod|android.*mobile/i.test(ua) || r.os === "ios";
   r.webview = /; wv\)|FBAN|FBAV|Instagram|Line\/|KAKAOTALK|Snapchat|GSA\//.test(ua);
   let m;
-  if (r.os === "ios") {
+  // Every browser on iOS is WebKit, including an iPad asking for the desktop site, which calls itself a Mac.
+  if (r.os === "ios" || /crios\/|fxios\/|edgios\//i.test(ua)) {
     r.engine = "webkit";
     r.browser = /crios/i.test(ua) ? "chrome" : /fxios/i.test(ua) ? "firefox" : /edgios/i.test(ua) ? "edge" : "safari";
   } else if ((m = ua.match(/firefox\/(\d+)/i))) {
@@ -43,29 +45,34 @@ export function requestRisk(ctx, cfg) {
   const out = { score: 0, reasons: [], verdict: "challenge", bot: null, network: null };
   const add = (n, why) => { out.score += n; out.reasons.push(why); };
 
+  const net = ctx.ip ? cfg.ranges.match(ctx.ip) : null;
+  const netAction = net && (cfg.networks[net.group] || "risky");
+  if (net) out.network = net.label;
+  // Block lists come first: no user agent talks its way past one.
+  if (netAction === "block") {
+    out.verdict = "block";
+    out.reasons.push(`net:${net.group}:${net.label}`);
+    return out;
+  }
+
   // 1. Self-identified automated clients.
   const bot = classifyUA(ua);
   if (bot) {
     out.bot = bot;
     const action = cfg.bots[bot.cat] || "block";
     out.reasons.push(`ua:${bot.cat}:${bot.name}`);
-    if (action === "allow") { out.verdict = "allow"; return out; }
+    // `claimed`: only the User-Agent, which anyone can write, says so.
+    if (action === "allow") { out.verdict = "allow"; out.claimed = netAction !== "allow"; return out; }
     if (action === "verify") { out.verdict = "verify"; return out; }
     if (action === "block") { out.verdict = "block"; return out; }
     add(40, "ua:challenge");
   }
 
   // 2. Networks.
-  if (ctx.ip) {
-    const net = cfg.ranges.match(ctx.ip);
-    if (net) {
-      out.network = net.label;
-      const action = cfg.networks[net.group] || "risky";
-      out.reasons.push(`net:${net.group}:${net.label}`);
-      if (action === "block") { out.verdict = "block"; return out; }
-      if (action === "allow") { out.verdict = "allow"; return out; }
-      add(net.group === "datacenter" ? 30 : 45, "net:risky");
-    }
+  if (net) {
+    out.reasons.push(`net:${net.group}:${net.label}`);
+    if (netAction === "allow") { out.verdict = "allow"; return out; }
+    add(net.group === "datacenter" ? 30 : 45, "net:risky");
   }
 
   // 3. Header consistency. Browsers are extremely regular about these;
@@ -91,7 +98,7 @@ export function requestRisk(ctx, cfg) {
     if (p.engine === "blink" && p.major >= 90 && !p.webview && !chUA && p.browser !== "samsung") add(20, "hdr:no-client-hints");
     if ((p.engine === "gecko" || p.engine === "webkit") && chUA) add(30, "hdr:hints-on-non-chromium");
     if (chUA && p.major) {
-      const m = chUA.match(/"(?:Google Chrome|Chromium|Microsoft Edge|Opera|Brave)";v="(\d+)"/);
+      const m = chUA.match(/"(?:Google Chrome|Chromium|Microsoft Edge|Brave)";v="(\d+)"/);
       if (m && Math.abs(+m[1] - p.major) > 1) add(30, "hdr:hints-version-mismatch");
     }
     const chMobile = h.get("sec-ch-ua-mobile");
@@ -131,7 +138,8 @@ export function signalRisk(sig, ctx, ch) {
   if (Array.isArray(sig.auto) && sig.auto.length) block(`sig:automation:${names(sig.auto)}`);
   if (sig.wd === true) block("sig:webdriver");
   if (sig.all !== true) block("sig:no-html-dda"); // document.all quirk: jsdom, happy-dom, linkedom...
-  if (sig.lay !== ch.lw + 2 * ch.lp + 2) block("sig:layout"); // no real layout engine
+  // No real layout engine. Not exact: scaled or zoomed screens snap the probe's 1px borders to device pixels.
+  if (!(Math.abs(sig.lay - (ch.lw + 2 * ch.lp + 2)) <= 8)) block("sig:layout");
   if (/headless/i.test(ua) || (sig.uad && JSON.stringify(sig.uad.b || "").match(/headless/i))) block("sig:headless");
   if (sig.nat === false) block("sig:patched-natives");
   if (sig.rwd === true) block("sig:webdriver-hidden"); // true in a clean realm, hidden in the page
@@ -144,7 +152,11 @@ export function signalRisk(sig, ctx, ch) {
   if (sig.whc && sig.hc && sig.whc !== sig.hc) add(25, "sig:worker-cores-differ");
   if (sig.wlang && sig.lang && sig.wlang !== (sig.lang || []).join(",")) add(25, "sig:worker-lang-differs");
   if (sig.eng && p.engine !== "?" && sig.eng !== p.engine) add(50, `sig:engine:${short(sig.eng)}-vs-${p.engine}`);
-  if (Array.isArray(sig.tamp) && sig.tamp.length) add(40, `sig:tampered:${names(sig.tamp)}`);
+  // Language switchers, privacy tools and Tern's browser patch just the locale.
+  // With DevTools open that must stay under a block. Automation kits patch more.
+  if (Array.isArray(sig.tamp) && sig.tamp.length) {
+    add(sig.tamp.every((p) => p === "language" || p === "languages") ? 20 : 40, `sig:tampered:${names(sig.tamp)}`);
+  }
   if (sig.cdp === true) add(30, "sig:devtools-protocol");
   if (sig.perm === true) add(35, "sig:permission-inconsistency");
 
@@ -158,7 +170,7 @@ export function signalRisk(sig, ctx, ch) {
   if (sig.uad) {
     if (p.engine !== "blink") add(30, "sig:uadata-on-non-chromium");
     const brands = Array.isArray(sig.uad.b) ? sig.uad.b : [];
-    const ver = brands.map((b) => String(b).match(/^(?:Google Chrome|Chromium|Microsoft Edge|Opera|Brave)\/(\d+)/)).find(Boolean);
+    const ver = brands.map((b) => String(b).match(/^(?:Google Chrome|Chromium|Microsoft Edge|Brave)\/(\d+)/)).find(Boolean);
     if (ver && p.major && Math.abs(+ver[1] - p.major) > 1) add(30, "sig:uadata-version-mismatch");
     if (typeof sig.uad.m === "boolean" && sig.uad.m !== p.mobile && p.os !== "ios") add(20, "sig:uadata-mobile-mismatch");
   } else if (p.engine === "blink" && p.major >= 90 && sig.sc === true && !p.webview && p.browser !== "samsung") {

@@ -143,14 +143,17 @@ All runs on one machine (16-core x86, Chrome 150). Bot runs used the real tools 
 
 **Floods, with nothing in front.** Node on one core with `shield: true`, attacked by 6 other cores from real, separate addresses. *Members* already have a pass, *visitors* are new and have to solve the puzzle. The numbers are how many got their page. Runs last 12 seconds, or 30 (†) and 25 (‡). Reproduce with [`npm run flood`](docs/hosting.md#test-it-yourself) (Linux).
 
-| attack | rate | 0.3.0 members | 0.3.0 visitors | 0.4.0 members | 0.4.0 visitors |
+| attack | rate | 0.3.0 members | 0.3.0 visitors | 0.5.0 members | 0.5.0 visitors |
 |---|---|---|---|---|---|
-| one address, page flood | 11k → 30k/s | 25% | 0% | 100% | 100% |
+| one address, page flood | 11k → 29k/s | 25% | 0% | 100% | 100% |
 | botnet, page flood † | 9k/s | 100% | 0% | 100% | 100% |
-| botnet that waits in line like a browser ‡ | 2.3k/s | not tested | not tested | 100% | 100% |
+| botnet that waits in line like a browser ‡ | 2.4k/s | not tested | not tested | 100% | 100% |
 | botnet, junk answers † | 6k/s | 100% | 0% | 100% | 100% |
-| 60 addresses downloading abhi's scripts | 8k → 23k/s | 24% | 0% | 100% | 100% |
+| 60 addresses downloading abhi's scripts | 8k → 19k/s | 24% | 0% | 100% | 100% |
 | slowloris, 12,000 connections | | 28% | 25% | 100% | 100% |
+| 12,000 uploads that never finish | 5.5k/s | not tested | not tested | 99% | 100% |
+
+The last one is new: 0.4.0 served 16% of members and no visitors under it.
 
 Members do feel a botnet flood: their median page went from 1ms to about 0.3s while it saturated the core.
 

@@ -97,7 +97,13 @@ import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
     shutdown();
     root.dataset.s = "err";
     say("", `${text}${retry ? ' <button type="button" id="abhi-r">try again</button>' : ""}`);
-    if (retry) setTimeout(() => { const b = $("abhi-r"); if (b) b.onclick = () => location.reload(); }, 200);
+    if (retry) setTimeout(() => {
+      const b = $("abhi-r");
+      if (b) b.onclick = () => {
+        try { sessionStorage.removeItem("abhi:l"); } catch {} // asked for, so not a cookie loop
+        location.reload();
+      };
+    }, 200);
   }
 
   (async () => {
@@ -134,6 +140,8 @@ import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
         if (data.r !== "expired") say("one more moment");
         continue;
       }
+      // The network changed under us (Wi-Fi to mobile, say). A fresh page fixes it.
+      if (data.r === "binding") return location.reload();
       if (data.r === "rate-limited") return fail("too many attempts. wait a minute.", true);
       return fail("couldn't verify your browser.", true);
     }

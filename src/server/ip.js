@@ -71,9 +71,10 @@ function parse6(s) {
 }
 
 export function parseCIDR(cidr) {
-  const [addr, len] = String(cidr).split("/");
+  const [addr, len, extra] = String(cidr).split("/");
   const ip = parseIP(addr);
-  if (!ip) throw new Error(`abhi: bad CIDR "${cidr}"`);
+  // +"" is 0: a stray slash would turn one address into all of them.
+  if (!ip || extra !== undefined || (len !== undefined && !/^\d{1,3}$/.test(len))) throw new Error(`abhi: bad CIDR "${cidr}"`);
   const max = ip.v === 4 ? 32 : 128;
   const bits = len === undefined ? max : +len;
   if (!(bits >= 0 && bits <= max)) throw new Error(`abhi: bad CIDR "${cidr}"`);

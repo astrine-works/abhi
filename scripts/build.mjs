@@ -1,13 +1,12 @@
 // Bundles the browser code into src/server/assets.js (committed, so users of
 // the package never need a bundler). Run with: bun scripts/build.mjs
-import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { assetsVersion } from "./assets-version.mjs";
 
-const root = new URL("..", import.meta.url).pathname;
-const srcFiles = [...readdirSync(join(root, "src/client")).map((f) => join(root, "src/client", f)),
-  ...readdirSync(join(root, "src/shared")).map((f) => join(root, "src/shared", f))].sort();
-const version = createHash("sha256").update(srcFiles.map((f) => readFileSync(f)).join("\0")).digest("hex").slice(0, 10);
+const root = fileURLToPath(new URL("..", import.meta.url));
+const version = assetsVersion(root);
 
 async function bundle(entry) {
   const out = await Bun.build({
