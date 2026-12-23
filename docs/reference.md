@@ -9,6 +9,7 @@ What abhi exports, answers and logs. Options are in [configuration](configuratio
 - [Responses](#responses)
 - [Log events](#log-events)
 - [Reasons and scores](#reasons-and-scores)
+- [Filter detection](#filter-detection)
 - [Stores](#stores)
 - [Cookies and data](#cookies-and-data)
 
@@ -272,6 +273,38 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | `binding` | the address or user agent changed during the check |
 | `replay` | the answer was already used |
 | `shield:attack-mode` | |
+
+## Filter detection
+
+[`detectFilters`](configuration.md#detectfilters) does all of this for you. These are for counting on your own pages.
+
+In the browser, bundled into your script:
+
+```js
+import { detectFilterExtensions } from "@astrine-works/abhi/filters";
+
+const found = await detectFilterExtensions(); // ["linewize_connect"]
+```
+
+It resolves to the slugs found, and to `[]` outside desktop Chromium. If your page has a Content Security Policy, it has to allow `connect-src chrome-extension:`. `timeoutMs` (default `1200`) limits each probe.
+
+On the server:
+
+```js
+import { createFilterTracker } from "@astrine-works/abhi/filters";
+
+const tracker = createFilterTracker();
+tracker.record(visitorKey, found, { chromeOs: false });
+tracker.summary();
+```
+
+| | |
+|---|---|
+| `record(key, slugs, { chromeOs })` | counts one browser. Returns `false` if `key` was counted before. Pass `null` as the key if you deduplicate yourself. Unknown slugs are ignored. |
+| `summary()` | `totalScans`, `filteredUsers`, `unfilteredUsers`, `chromeOsUsers`, `catalogSize`, and `items`: every filter with `users`, `percent` and `detectable` |
+| `reset()` | starts again from zero |
+
+`createFilterTracker({ maxVisitors })` sets how many keys it remembers (100,000). The list it probes is `FILTER_EXTENSIONS`: `slug`, `name`, `vendor`, `id`, the `resources` it loads (empty if the filter can't be detected) and `verified`. What a browser reports can be forged, so treat the counts as estimates.
 
 ## Stores
 
