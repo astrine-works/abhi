@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { createServer, request as httpRequest } from "node:http";
 
 import dns from "node:dns/promises";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { connect as connectH2, createServer as createH2 } from "node:http2";
 import { syncBuiltinESMExports } from "node:module";
 import { connect } from "node:net";
 import { gunzipSync } from "node:zlib";
@@ -771,6 +772,105 @@ test("api() created per request still shares one limit", async () => {
   const call = () => g.api({ limit: 1 }).fetch(new Request(ORIGIN + "/api/x", { headers: navHeaders() }), { ip: IP });
   assert.equal((await call()).status, 401);
   assert.equal((await call()).status, 429);
+});
+
+const PASSWORD = "correct horse battery";
+const basic = (password) => ({ authorization: `Basic ${Buffer.from(`admin:${password}`).toString("base64")}` });
+const panelPage = (g, headers = basic(PASSWORD), origin = ORIGIN) =>
+  g.fetch(new Request(origin + "/.abhi/panel", { headers: navHeaders(headers) }), { ip: IP });
+
+test("panel: off unless configured, and behind its password over HTTPS only", async () => {
+  assert.equal((await panelPage(mk())).status, 404);
+  assert.throws(() => mk({ panel: { password: "short" } }), /panel\.password/);
+  const g = mk({ panel: { password: PASSWORD } });
+  const anonymous = await panelPage(g, {});
+  assert.equal(anonymous.status, 401);
+  assert.match(anonymous.headers.get("www-authenticate"), /^Basic /);
+  assert.equal((await panelPage(g, basic("wrong password!!"))).status, 401);
+  assert.equal((await panelPage(g, { authorization: "Basic %%%" })).status, 401);
+  assert.equal((await panelPage(g)).status, 200);
+  assert.equal((await panelPage(g, basic(PASSWORD), "http://example.com")).status, 403);
+});
+
+test("panel: guessing the password gets cut off, even once it's right", async () => {
+  const g = mk({ panel: PASSWORD });
+  for (let i = 0; i < 120; i++) assert.equal((await panelPage(g, basic(`guess number ${i}`))).status, 401);
+  assert.equal((await panelPage(g)).status, 429);
+});
+
+test("panel: request data is escaped", async () => {
+  const g = mk({ panel: PASSWORD });
+  await get(g, "/<script>", { "user-agent": 'curl/8 <img src=x onerror="alert(1)">', accept: "text/html" });
+  const html = await (await panelPage(g)).text();
+  assert.match(html, /ua:tool:tool/);
+  assert.match(html, /&lt;img src=x/);
+  assert.doesNotMatch(html, /<img|<script(?! nonce=)/);
+  const searched = await (await g.fetch(new Request(ORIGIN + '/.abhi/panel?view=activity&q="><script>', { headers: navHeaders(basic(PASSWORD)) }), { ip: IP })).text();
+  assert.match(searched, /value="&quot;&gt;&lt;script&gt;"/);
+  assert.doesNotMatch(searched, /<script(?! nonce=)|curl\/8/, "escaped, and rows that don't match are left out");
+});
+
+test("detectFilters: the checking screen reports, the guard counts passes only", async () => {
+  const g = mk({ detectFilters: true });
+  const page = await get(g, "/");
+  assert.match(page.headers.get("content-security-policy"), /connect-src 'self' chrome-extension:;/);
+  const cfg = configFrom(await page.text());
+  assert.equal(cfg.x, 1);
+  const send = (c, sig) => post(g, "/.abhi/verify", { t: c.t, n: solveChallenge(c), g: encode({ ...cleanSignals(c), ...sig }, c) });
+  await send(cfg, { ext: ["linewize_connect", "linewize_connect", "made-up"] });
+  await send(await challenge(g), { wd: true, ext: ["gaggle"] }); // a bot
+  await send(await challenge(g), {}); // couldn't probe: not a scan
+  const s = g.filterStats();
+  assert.deepEqual([s.totalScans, s.filteredUsers], [1, 1]);
+  assert.deepEqual(s.items.filter((i) => i.users).map((i) => [i.slug, i.users]), [["linewize_connect", 1]]);
+
+  const off = mk();
+  const plain = await get(off, "/");
+  assert.doesNotMatch(plain.headers.get("content-security-policy"), /chrome-extension/);
+  assert.equal(configFrom(await plain.text()).x, undefined);
+  assert.equal(off.filterStats(), null);
+});
+
+test("report values are trimmed and printable before they reach logs", async () => {
+  const reasons = [];
+  const g = mk({ log: (e) => reasons.push(...(e.reasons || [])) });
+  const cfg = await challenge(g);
+  const sig = { ...cleanSignals(cfg), pl: "x\n[abhi] pass " + "y".repeat(5000) };
+  await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode(sig, cfg) });
+  const reason = reasons.find((r) => r.startsWith("sig:platform:"));
+  assert.ok(reason.length < 80 && !reason.includes("\n"), reason);
+});
+
+test("api({ captcha: true }): a token solved elsewhere is refused", async () => {
+  const g = mk();
+  const ch = (await (await post(g, "/.abhi/challenge", {})).json()).challenge;
+  const { token } = await (await post(g, "/.abhi/verify", { t: ch.t, n: solveChallenge(ch), g: encode(cleanSignals(ch), ch) })).json();
+  const call = (ip) => g.api({ captcha: true }).fetch(new Request(ORIGIN + "/api/signup", { method: "POST", headers: navHeaders({ origin: ORIGIN, "sec-fetch-site": "same-origin", "x-abhi-token": token }) }), { ip });
+  assert.equal((await call("198.51.100.77")).status, 403);
+  assert.equal(await call(IP), null, "the stranger didn't spend it");
+});
+
+test("settings that would fail silently are refused", () => {
+  assert.throws(() => mk({ bind: "Exact" }), /bind/);
+  for (const prefix of ["", "/", "abhi"]) assert.throws(() => mk({ prefix }), /prefix/);
+  mk({ prefix: "/_guard/" });
+});
+
+test("node adapter works behind HTTP/2", async () => {
+  const mw = mk().node();
+  const server = createH2((req, res) => mw(req, res, (err) => res.end(err ? "error" : "content")));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const session = connectH2(`http://127.0.0.1:${server.address().port}`);
+  try {
+    const stream = session.request({ ":path": "/", ...navHeaders() });
+    const [headers] = await once(stream, "response");
+    stream.resume();
+    assert.equal(headers[":status"], 403);
+    assert.equal(headers["x-abhi"], "challenge");
+  } finally {
+    session.close();
+    server.close();
+  }
 });
 
 test("WASM scrypt matches native scrypt", async () => {

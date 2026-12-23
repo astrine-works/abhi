@@ -1,39 +1,42 @@
-// Client-side and server-side school/web filter extension detection.
-// Probes chrome-extension://<id>/<web_accessible_resource> and aggregates
-// anonymous per-filter usage counts without storing raw visitor PII.
+// School / web filter extension detection. A page can only see an extension
+// through the files it lists in `web_accessible_resources`, so those are the
+// probes. Checked against each extension's Chrome Web Store package:
+//   resources: []      lists nothing a normal page may read, so it can't be detected
+//   verified: false    package isn't publicly downloadable, probes are untested
+// A miss never proves absence: treat every count as a lower bound.
+
+const F = (slug, name, vendor, id, resources, verified = true) =>
+  Object.freeze({ slug, name, vendor, id, resources: Object.freeze(resources), verified });
 
 export const FILTER_EXTENSIONS = Object.freeze([
-  { slug: "goguardian_main", name: "GoGuardian", vendor: "GoGuardian", id: "haldlgldplgnggkjaafhelgiaglafanh", resources: ["youtube_injection.js", "icons/static-light-16.png"] },
-  { slug: "goguardian_license", name: "GoGuardian License", vendor: "GoGuardian", id: "lebhpmlligofigppnjkflmkagdgagcaj", resources: ["16.png", "manifest.json"] },
-  { slug: "securly-for-chromebooks", name: "Securly for Chromebooks", vendor: "Securly", id: "iheobagjkfklnlikgihanlhcddjoihkg", resources: ["blocked.html", "icon16.png"] },
-  { slug: "securly-for-chromebooks-legacy", name: "Securly Legacy", vendor: "Securly", id: "iheobagjkfklnlikgihanlhcddjoihkg", resources: ["icon16.png"] },
-  { slug: "securly-for-chrome-browser", name: "Securly for Chrome", vendor: "Securly", id: "joflmkccibkooplaeoinecjbmdebglab", resources: ["blocked.html", "icon16.png"] },
-  { slug: "securly-for-edge-browser", name: "Securly for Edge", vendor: "Securly", id: "ckecmkbnoanpgplccmnoikfmpcdladkc", resources: ["blocked.html", "icon16.png"] },
-  { slug: "securly-classroom", name: "Securly Classroom", vendor: "Securly", id: "hkobaiihndnbfhbkmjjfbdimfbdcppdh", resources: ["blocking/redirect.html", "blocking/screenlock.css"] },
-  { slug: "lightspeed_alert_helper", name: "Lightspeed Alert", vendor: "Lightspeed", id: "jaoebcikabjppaclpgbodmmnfjihdngk", resources: ["icon-16.png", "manifest.json"] },
-  { slug: "lightspeed_insight_agent", name: "Lightspeed Insight", vendor: "Lightspeed", id: "njdniclgegijdcdliklgieicanpmcngj", resources: ["manifest.json"] },
-  { slug: "lightspeed_signal_helper", name: "Lightspeed Signal", vendor: "Lightspeed", id: "hibapfglclddpijkfkglgoiegonbdnli", resources: ["icon-16.png", "manifest.json"] },
-  { slug: "linewize_connect", name: "Linewize Connect", vendor: "Linewize", id: "ddfbkhpmcdbciejenfcolaaiebnjcbfc", resources: ["background/assets/imgs/Close.svg", "background/assets/pages/default-blocked.html"] },
-  { slug: "blocksi_ai_web_filter", name: "Blocksi AI Web Filter", vendor: "Blocksi", id: "celjchjgliegnlalhjegfcaacphgdkij", resources: ["content.styles.css", "ext-ico.svg"] },
-  { slug: "lanschool_air", name: "LanSchool Air", vendor: "LanSchool", id: "baleiojnjpgeojohhhfbichcodgljmnj", resources: ["icon16.png", "manifest.json"] },
-  { slug: "lanschool_student", name: "LanSchool Student", vendor: "LanSchool", id: "ifeifkfohlobcbhmlfkenopaimbmnahb", resources: ["images/icon16.png", "manifest.json"] },
-  { slug: "lanschool_web_helper", name: "LanSchool Web Helper", vendor: "LanSchool", id: "honjcnefekfnompampcpmcdadibmjhlk", resources: ["style.css", "blocked.html"] },
-  { slug: "gaggle", name: "Gaggle", vendor: "Gaggle", id: "bhahdfjamnjafbgghnaomlafjnmbimfj", resources: ["ext/pages/chat/index.html", "ext/pages/blocked/index.html"] },
-  { slug: "iboss_cloud_connector", name: "iboss Cloud Connector", vendor: "iboss", id: "mkhjobnjhllkhekbbedlkmgcglgaeidc", resources: ["index.html", "dnrPage.html"] },
-  { slug: "contentkeeper_ck_express_tp", name: "ContentKeeper CK Express", vendor: "ContentKeeper", id: "allahmdcdojnlikmpkdpcopgmjfdafch", resources: ["loading.html", "ckSettings.html"] },
-  { slug: "cisco_security_for_chromebook", name: "Cisco Umbrella", vendor: "Cisco", id: "jgnjaoilojahgagddnkeankieagghabk", resources: ["images/UCC-SWG-Enabled-16.png", "manifest.json"] },
-  { slug: "dnsfilter", name: "DNSFilter", vendor: "DNSFilter", id: "ahailcbfmbjeilfjapehbjlclkeffojh", resources: ["img/icon-16.png", "manifest.json"] },
-  { slug: "dyknow-cloud", name: "DyKnow Cloud", vendor: "DyKnow", id: "kmpjlilnemjciohjckjadmgmicoldglf", resources: ["images/icon-128.png", "manifest.json"] },
-  { slug: "forcepoint_dlp_extension", name: "Forcepoint DLP", vendor: "Forcepoint", id: "emjfifdkpmbpjjpknhalbjhfbnfgljci", resources: ["icon-128.png", "manifest.json"] },
-  { slug: "fortinet_forticlient_chrome_webfilter", name: "FortiClient Chrome", vendor: "Fortinet", id: "mbdegapampkgaclohepfibppdhongjgh", resources: ["logo128.png", "manifest.json"] },
-  { slug: "fortinet_forticlient_chromebook_webfilter", name: "FortiClient Chromebook", vendor: "Fortinet", id: "igbgpehnbmhgdgjbhkkpedommgmfbeao", resources: ["manifest.json"] },
-  { slug: "senso_extension", name: "Senso.cloud", vendor: "Senso", id: "gkncegdiihdghhkfpnnodppcbjeeimkc", resources: ["gDocSetFlags.js", "images/icon.png"] },
-  { slug: "smoothwall_cloud_filter", name: "Smoothwall Cloud Filter", vendor: "Smoothwall", id: "jbldkhfglmgeihlcaeliadhipokhocnm", resources: ["images/smoothwall-icon-16x16.png", "manifest.json"] },
-  { slug: "smoothwall_safeguarding_client", name: "Smoothwall Safeguarding", vendor: "Smoothwall", id: "donbapingkdboklmjcfmpagmdohkgphg", resources: ["Monitor16.png", "manifest.json"] },
-  { slug: "sophos_chrome_security", name: "Sophos Chrome Security", vendor: "Sophos", id: "lkffbjbdklhachngaoeelmcgijmlicph", resources: ["res/icon-128x128.png", "manifest.json"] },
+  F("goguardian_main", "GoGuardian", "GoGuardian", "haldlgldplgnggkjaafhelgiaglafanh", ["youtube_injection.js", "icons/static-light-16.png"], false),
+  F("goguardian_license", "GoGuardian License", "GoGuardian", "lebhpmlligofigppnjkflmkagdgagcaj", ["16.png", "manifest.json"], false),
+  F("securly-for-chromebooks", "Securly for Chromebooks", "Securly", "iheobagjkfklnlikgihanlhcddjoihkg", ["logo.svg", "tt-alert.svg"]),
+  F("securly-for-chrome-browser", "Securly for Chrome", "Securly", "joflmkccibkooplaeoinecjbmdebglab", ["blocked.html", "icon16.png"], false),
+  F("securly-for-edge-browser", "Securly for Edge", "Securly", "ckecmkbnoanpgplccmnoikfmpcdladkc", ["blocked.html", "icon16.png"], false),
+  F("securly-classroom", "Securly Classroom", "Securly", "hkobaiihndnbfhbkmjjfbdimfbdcppdh", ["blocking/redirect.html", "blocking/screenlock.css"], false),
+  F("lightspeed_alert_helper", "Lightspeed Alert", "Lightspeed", "jaoebcikabjppaclpgbodmmnfjihdngk", []),
+  F("lightspeed_insight_agent", "Lightspeed Insight", "Lightspeed", "njdniclgegijdcdliklgieicanpmcngj", ["env/prod.json"]),
+  F("lightspeed_signal_helper", "Lightspeed Signal", "Lightspeed", "hibapfglclddpijkfkglgoiegonbdnli", []),
+  F("linewize_connect", "Linewize Connect", "Linewize", "ddfbkhpmcdbciejenfcolaaiebnjcbfc", ["background/assets/imgs/Close.svg", "background/assets/pages/default-blocked.html"]),
+  F("blocksi_ai_web_filter", "Blocksi AI Web Filter", "Blocksi", "celjchjgliegnlalhjegfcaacphgdkij", []),
+  F("lanschool_air", "LanSchool Air", "LanSchool", "baleiojnjpgeojohhhfbichcodgljmnj", []),
+  F("lanschool_student", "LanSchool Student", "LanSchool", "ifeifkfohlobcbhmlfkenopaimbmnahb", []),
+  F("lanschool_web_helper", "LanSchool Web Helper", "LanSchool", "honjcnefekfnompampcpmcdadibmjhlk", ["style.css", "blocked.html"]),
+  F("gaggle", "Gaggle", "Gaggle", "bhahdfjamnjafbgghnaomlafjnmbimfj", ["ext/pages/blocked/index.html"]),
+  F("iboss_cloud_connector", "iboss Cloud Connector", "iboss", "mkhjobnjhllkhekbbedlkmgcglgaeidc", ["index.html", "dnrPage.html"]),
+  F("contentkeeper_ck_express_tp", "ContentKeeper CK Express", "ContentKeeper", "allahmdcdojnlikmpkdpcopgmjfdafch", ["loading.html", "ckSettings.html"]),
+  F("cisco_security_for_chromebook", "Cisco Umbrella", "Cisco", "jgnjaoilojahgagddnkeankieagghabk", []),
+  F("dnsfilter", "DNSFilter", "DNSFilter", "ahailcbfmbjeilfjapehbjlclkeffojh", ["img/icon-16.png", "manifest.json"], false),
+  F("dyknow-cloud", "DyKnow Cloud", "DyKnow", "kmpjlilnemjciohjckjadmgmicoldglf", []),
+  F("forcepoint_dlp_extension", "Forcepoint DLP", "Forcepoint", "emjfifdkpmbpjjpknhalbjhfbnfgljci", []),
+  F("fortinet_forticlient_chrome_webfilter", "FortiClient Chrome", "Fortinet", "mbdegapampkgaclohepfibppdhongjgh", []),
+  F("fortinet_forticlient_chromebook_webfilter", "FortiClient Chromebook", "Fortinet", "igbgpehnbmhgdgjbhkkpedommgmfbeao", ["block_iframe.html"]),
+  F("senso_extension", "Senso.cloud", "Senso", "gkncegdiihdghhkfpnnodppcbjeeimkc", []),
+  F("smoothwall_cloud_filter", "Smoothwall Cloud Filter", "Smoothwall", "jbldkhfglmgeihlcaeliadhipokhocnm", []),
+  F("smoothwall_safeguarding_client", "Smoothwall Safeguarding", "Smoothwall", "donbapingkdboklmjcfmpagmdohkgphg", []),
+  F("sophos_chrome_security", "Sophos Chrome Security", "Sophos", "lkffbjbdklhachngaoeelmcgijmlicph", ["res/icon-128x128.png"]),
 ]);
-
-const VALID_SLUGS = new Set(FILTER_EXTENSIONS.map((f) => f.slug));
 
 /**
  * Browser-side probe for installed filter extensions.
@@ -41,7 +44,6 @@ const VALID_SLUGS = new Set(FILTER_EXTENSIONS.map((f) => f.slug));
  */
 export async function detectFilterExtensions({ timeoutMs = 1200, fetchImpl = globalThis.fetch } = {}) {
   if (typeof fetchImpl !== "function") return [];
-  const seen = new Set();
 
   const probe = async (extId, resource) => {
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -60,52 +62,44 @@ export async function detectFilterExtensions({ timeoutMs = 1200, fetchImpl = glo
     }
   };
 
-  await Promise.allSettled(
+  const found = await Promise.all(
     FILTER_EXTENSIONS.map(async (sig) => {
       for (const resource of sig.resources) {
-        if (await probe(sig.id, resource)) {
-          seen.add(sig.slug);
-          return;
-        }
+        if (await probe(sig.id, resource)) return sig.slug;
       }
+      return null;
     }),
   );
-
-  return [...seen];
+  return found.filter(Boolean);
 }
 
 /**
- * Server-side privacy-preserving filter telemetry tracker.
- * Deduplicates visitors by opaque caller-supplied key and ignores unknown slugs.
+ * Aggregate, in-memory counts of detected filters. Keeps no visitor data
+ * beyond the opaque keys used to deduplicate.
  */
 export function createFilterTracker({ maxVisitors = 100_000 } = {}) {
+  const slugs = new Set(FILTER_EXTENSIONS.map((f) => f.slug));
   const counts = new Map();
   const seen = new Set();
   let totalScans = 0;
-  let unfilteredUsers = 0;
+  let filteredUsers = 0;
   let chromeOsUsers = 0;
 
   return {
+    /** `visitorKey: null` means the caller already deduplicated. */
     record(visitorKey, detected = [], { chromeOs = false } = {}) {
-      if (!visitorKey || typeof visitorKey !== "string") return false;
-      if (seen.size >= maxVisitors) seen.clear();
-      if (seen.has(visitorKey)) return false;
-      seen.add(visitorKey);
+      if (visitorKey !== null) {
+        if (!visitorKey || typeof visitorKey !== "string" || seen.has(visitorKey)) return false;
+        // Full: forget the oldest one, not everybody.
+        if (seen.size >= maxVisitors) seen.delete(seen.values().next().value);
+        seen.add(visitorKey);
+      }
 
       totalScans += 1;
       if (chromeOs) chromeOsUsers += 1;
-
-      const valid = Array.isArray(detected)
-        ? [...new Set(detected.filter((s) => typeof s === "string" && VALID_SLUGS.has(s)))]
-        : [];
-
-      if (!valid.length) {
-        unfilteredUsers += 1;
-        return true;
-      }
-      for (const slug of valid) {
-        counts.set(slug, (counts.get(slug) || 0) + 1);
-      }
+      const valid = new Set(Array.isArray(detected) ? detected.filter((s) => slugs.has(s)) : []);
+      if (valid.size) filteredUsers += 1;
+      for (const slug of valid) counts.set(slug, (counts.get(slug) || 0) + 1);
       return true;
     },
 
@@ -113,13 +107,13 @@ export function createFilterTracker({ maxVisitors = 100_000 } = {}) {
       const items = FILTER_EXTENSIONS.map((entry) => {
         const users = counts.get(entry.slug) || 0;
         const percent = totalScans > 0 ? Math.round((users / totalScans) * 1000) / 10 : 0;
-        return { ...entry, users, percent };
+        return { ...entry, detectable: entry.resources.length > 0, users, percent };
       }).sort((a, b) => b.users - a.users || a.name.localeCompare(b.name));
 
       return {
         totalScans,
-        filteredUsers: Math.max(0, totalScans - unfilteredUsers),
-        unfilteredUsers,
+        filteredUsers,
+        unfilteredUsers: totalScans - filteredUsers,
         chromeOsUsers,
         catalogSize: FILTER_EXTENSIONS.length,
         items,
@@ -130,7 +124,7 @@ export function createFilterTracker({ maxVisitors = 100_000 } = {}) {
       counts.clear();
       seen.clear();
       totalScans = 0;
-      unfilteredUsers = 0;
+      filteredUsers = 0;
       chromeOsUsers = 0;
     },
   };

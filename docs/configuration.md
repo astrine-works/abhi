@@ -20,6 +20,8 @@ Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, 
 | [`trustProxy`](#trustproxy) | `false` | where the visitor's address comes from |
 | [`store`](#store) | in memory | shared state for more than one process |
 | [`log`](#log) | none | called for every decision |
+| [`panel`](#panel) | off | a web page showing what abhi is doing |
+| [`detectFilters`](#detectfilters) | off | count the web filters your visitors have installed |
 | [`bots`](#bots) | `"block"`, except real search engines | what happens to known bots |
 | [`allowSearchEngines`](#allowsearchengines) | `true` | let real search engines in |
 | [`ranges`](#ranges-and-networks) | web-filter ranges | lists of networks |
@@ -116,6 +118,37 @@ abhi({ secret, log: (event) => console.log(event.type, event.ip, event.path, eve
 ```
 
 Errors you throw in it are swallowed. It runs once per refused request, so during a flood don't do anything slow in it. Clients that hit `clientLimit` are only logged once.
+
+### `panel`
+
+A live, read-only dashboard at `/.abhi/panel` with a traffic chart, challenges, passes, refusals and their most common reasons, the latest refused requests, whether attack mode is on, and the [filter counts](#detectfilters).
+
+```js
+abhi({ secret, panel: { password: process.env.ABHI_PANEL_PASSWORD } });
+```
+
+| option | default | meaning |
+|---|---|---|
+| `password` | required | at least 12 characters. The browser asks for it; any user name works. |
+| `refresh` | `3` | seconds between updates while set to Live, `0` to update by hand only. The page updates in place; without JavaScript it reloads instead. |
+
+- **HTTPS only** (plain HTTP works on localhost). Behind a proxy that ends TLS, set [`trustProxy`](#trustproxy).
+- **Guessing is limited** to 120 tries a minute per client.
+- **Counts are per process** and start again when it restarts. With several instances or on Cloudflare Workers each shows only its own share; use [`log`](#log) for totals.
+- It shows visitors' addresses and user agents, like your logs do. Give the password only to people who may read those.
+
+### `detectFilters`
+
+Counts which school and web filter extensions visitors have installed. While the checking screen runs, desktop Chromium browsers try to load a file that each extension shares with web pages, and report the ones that loaded. Read the counts on the [`panel`](#panel) or with [`guard.filterStats()`](reference.md#others).
+
+```js
+abhi({ secret, detectFilters: true });
+```
+
+- **Lower bounds.** Extensions that share no file with web pages can't be detected (Cisco, DyKnow and Smoothwall among them), and vendors can change theirs in any release. The panel lists which filters it can't see, and marks probes that couldn't be tested.
+- Only visitors who pass are counted, once a day per browser. Counts are per process.
+- It changes no score and blocks nobody.
+- **Tell your visitors.** Looking for installed extensions is a form of fingerprinting, and many people behind school filters are children. Say so in your privacy policy, and check the rules that apply to you.
 
 ## Who gets in
 

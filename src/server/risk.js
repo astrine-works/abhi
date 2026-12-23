@@ -110,6 +110,9 @@ export function requestRisk(ctx, cfg) {
 
 const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|lavapipe|mesa offscreen|microsoft basic render|vmware|virtualbox|parallels|svga3d|apple software renderer/i;
 const MAX_SIGNAL_SIZE = 16 * 1024;
+// Report values end up in reasons, and reasons in logs: keep them short and printable.
+const short = (v) => String(v).slice(0, 40).replace(/[^\w .:/@$-]/g, "?");
+const names = (list) => list.slice(0, 4).map((v) => short(v)).join(",");
 
 export function signalRisk(sig, ctx, ch) {
   const out = { score: 0, reasons: [], block: null };
@@ -125,14 +128,14 @@ export function signalRisk(sig, ctx, ch) {
   const ua = String(sig.ua || "");
 
   // --- definitive: these only happen under automation / fake DOMs ---------
-  if (Array.isArray(sig.auto) && sig.auto.length) block(`sig:automation:${sig.auto.slice(0, 4).join(",")}`);
+  if (Array.isArray(sig.auto) && sig.auto.length) block(`sig:automation:${names(sig.auto)}`);
   if (sig.wd === true) block("sig:webdriver");
   if (sig.all !== true) block("sig:no-html-dda"); // document.all quirk: jsdom, happy-dom, linkedom...
   if (sig.lay !== ch.lw + 2 * ch.lp + 2) block("sig:layout"); // no real layout engine
   if (/headless/i.test(ua) || (sig.uad && JSON.stringify(sig.uad.b || "").match(/headless/i))) block("sig:headless");
   if (sig.nat === false) block("sig:patched-natives");
   if (sig.rwd === true) block("sig:webdriver-hidden"); // true in a clean realm, hidden in the page
-  if (Array.isArray(sig.rlm) && sig.rlm.length) add(50, `sig:realm-mismatch:${sig.rlm.slice(0, 4).join(",")}`);
+  if (Array.isArray(sig.rlm) && sig.rlm.length) add(50, `sig:realm-mismatch:${names(sig.rlm)}`);
 
   // --- strong: identity inconsistencies -----------------------------------
   if (ua !== httpUA) add(50, "sig:ua-differs-from-http");
@@ -140,8 +143,8 @@ export function signalRisk(sig, ctx, ch) {
   if (sig.wpl && sig.pl && sig.wpl !== sig.pl) add(35, "sig:worker-platform-differs");
   if (sig.whc && sig.hc && sig.whc !== sig.hc) add(25, "sig:worker-cores-differ");
   if (sig.wlang && sig.lang && sig.wlang !== (sig.lang || []).join(",")) add(25, "sig:worker-lang-differs");
-  if (sig.eng && p.engine !== "?" && sig.eng !== p.engine) add(50, `sig:engine:${sig.eng}-vs-${p.engine}`);
-  if (Array.isArray(sig.tamp) && sig.tamp.length) add(40, `sig:tampered:${sig.tamp.slice(0, 4).join(",")}`);
+  if (sig.eng && p.engine !== "?" && sig.eng !== p.engine) add(50, `sig:engine:${short(sig.eng)}-vs-${p.engine}`);
+  if (Array.isArray(sig.tamp) && sig.tamp.length) add(40, `sig:tampered:${names(sig.tamp)}`);
   if (sig.cdp === true) add(30, "sig:devtools-protocol");
   if (sig.perm === true) add(35, "sig:permission-inconsistency");
 
@@ -151,7 +154,7 @@ export function signalRisk(sig, ctx, ch) {
     windows: /^win/i, mac: /^mac/i, linux: /linux|x11/i, chromeos: /linux|cros/i,
     android: /linux|android|arm|aarch/i, ios: /iphone|ipad|ipod|mac/i,
   }[p.os];
-  if (plOK && pl && !plOK.test(pl)) add(35, `sig:platform:${pl}-vs-${p.os}`);
+  if (plOK && pl && !plOK.test(pl)) add(35, `sig:platform:${short(pl)}-vs-${p.os}`);
   if (sig.uad) {
     if (p.engine !== "blink") add(30, "sig:uadata-on-non-chromium");
     const brands = Array.isArray(sig.uad.b) ? sig.uad.b : [];

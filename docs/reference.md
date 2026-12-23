@@ -16,10 +16,11 @@ What abhi exports, answers and logs. Options are in [configuration](configuratio
 
 | from | exports |
 |---|---|
-| `@astrine-works/abhi` | `abhi` (also the default export), `memoryStore`, `classifyUA`, `parseUA`, `UA_SIGNATURES`, `FILTER_NETWORKS` |
+| `@astrine-works/abhi` | `abhi` (also the default export), `memoryStore`, `classifyUA`, `parseUA`, `UA_SIGNATURES`, `FILTER_NETWORKS`, `FILTER_EXTENSIONS`, `detectFilterExtensions`, `createFilterTracker` |
 | `@astrine-works/abhi/node` | `harden` |
 | `@astrine-works/abhi/redis` | `redisStore` |
 | `@astrine-works/abhi/cloudflare` | `cloudflare`, `AbhiStore`, `durableStore` |
+| `@astrine-works/abhi/filters` | the last three above, safe to bundle for the browser |
 | `@astrine-works/abhi/pow` | the puzzle itself: `createScrypt`, `powInput`, `leadingZeroBits`, … |
 
 `classifyUA(userAgent)` returns `{ cat, name }` for a known bot, else `null`. It's handy for testing a user agent against the [categories](configuration.md#bots).
@@ -73,7 +74,7 @@ Checks a token from the [form widget](#the-form-widget). Resolves to:
 | `{ ok: false }` | missing, fake or older than 5 minutes |
 | `{ ok: false, replay: true }` | already used |
 
-Tokens aren't tied to an address, so check them in the same request that does the work.
+`validate()` only sees the token, so it can't tell who sends it. Check it in the same request that does the work. `guard.api({ captcha: true })` sees the request too, and only takes a token from the network and browser that solved it ([`bind`](configuration.md#bind)).
 
 ### `guard.isVerified(request, info)`
 
@@ -84,6 +85,7 @@ Resolves to `true` if the request carries a valid pass and its client isn't bann
 | | |
 |---|---|
 | `guard.preload()` | loads the custom blocked page now |
+| `guard.filterStats()` | counts per web filter since this process started, or `null` without [`detectFilters`](configuration.md#detectfilters) |
 | `guard.flooding(ip)` | is this address over `clientLimit`? Synchronous, and per process. |
 | `guard.store` | the store in use |
 | `guard.config` | the options after merging. Changing them later isn't supported. |
@@ -188,6 +190,7 @@ All under [`prefix`](configuration.md#prefix). Your app never sees them.
 | `POST /verify` | the answer to a puzzle |
 | `GET /blocked`, `/blocked/<file>` | the blocked page and its files |
 | `GET /h/<id>` | the trap link |
+| `GET /panel` | the [panel](configuration.md#panel), if turned on |
 
 `/challenge` and `/verify` are for abhi's own scripts and can change in any version.
 
@@ -325,8 +328,11 @@ For your privacy policy:
 | `abhi_pass` cookie | browser | up to `tokenTTL` (6 hours) |
 | `abhi_pass_wait` cookie | browser, only during a flood | 1 minute |
 | `abhi:l`, times of recent checks | browser session storage | until the tab closes |
+| `abhi:f`, when filters were last counted (with `detectFilters`) | browser local storage | until cleared |
 | address, with counters, strikes and bans | store | minutes, up to `banMs` |
 
 The pass holds an expiry date, a tier, and short hashes of the network and user agent.
 
 During a check, the browser reports its user agent, platform, languages, time zone, screen size, graphics card and similar details. abhi scores that report and then drops it: it's only kept if your `log` keeps it, and the log only gets the reasons. Nothing goes to us or anyone else.
+
+With [`detectFilters`](configuration.md#detectfilters) the report also lists the web filter extensions found. They're added to anonymous totals. With the [`panel`](configuration.md#panel), the last 50 refusals (address, path, user agent) are kept in memory.
