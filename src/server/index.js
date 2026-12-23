@@ -42,6 +42,7 @@ import { decodeSignals } from "./signals.js";
 export { memoryStore } from "./store.js";
 export { classifyUA, UA_SIGNATURES, FILTER_NETWORKS } from "./bots.js";
 export { parseUA } from "./risk.js";
+export { FILTER_EXTENSIONS, detectFilterExtensions, createFilterTracker } from "../shared/filters.js";
 
 const BOT_CATEGORIES = ["filter", "scanner", "ai", "seo", "search", "preview", "tool", "headless", "generic"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
