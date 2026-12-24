@@ -227,7 +227,7 @@ export function abhi(input = {}) {
     // First, so that a flood from one client costs as little as possible.
     if (cfg.limiter && ctx.client && !(await cfg.limiter(ctx.client))) {
       emit("block", ctx, { reasons: ["rate-limit:limiter"] });
-      return tooMany();
+      return path.startsWith(prefix + "/") ? tooMany() : dropped(429, 60);
     }
     if (path === prefix || path.startsWith(prefix + "/")) return endpoint(ctx, key, path.slice(prefix.length));
     // A path the URL parser rewrote ("/admin/../open") routes differently in the
@@ -252,6 +252,10 @@ export function abhi(input = {}) {
     // only be burning this visitor's rate limit.
     if (newcomer && /^i?frame$/.test(ctx.headers.get("sec-fetch-dest")) && ctx.headers.get("sec-fetch-site") === "cross-site") {
       return new Reply(null, { status: 403 });
+    }
+    // Takes checking pages and never answers them: nothing more to send it.
+    if (newcomer && shield && !isPrivateIP(ctx.ip) && shield.ignoring(ctx.client) && (await shield.underAttack())) {
+      return dropped(429, 60);
     }
     const waited = newcomer && !!shield && (await hasWaited(ctx, key));
     if (newcomer && shield?.full(waited)) return shedding(ctx, key, waited);
@@ -286,7 +290,7 @@ export function abhi(input = {}) {
       // One solved puzzle must not buy unlimited requests.
       if (cfg.passLimit && (await store.incr(`pb:${pass}`, 60_000)) > cfg.passLimit) {
         emit("block", ctx, { reasons: ["rate-limit:pass"] });
-        return tooMany();
+        return dropped(429, 60);
       }
       return null;
     }
@@ -297,11 +301,12 @@ export function abhi(input = {}) {
     }
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) {
       emit("block", ctx, { reasons: ["rate-limit:challenge"] });
-      return tooMany();
+      return dropped(429, 60);
     }
     const wait = await shedding(ctx, key, waited);
     if (wait) return wait;
 
+    shield?.handed(ctx.client);
     const tier = tierFor(risk.score);
     const ch = await issueChallenge(key, ctx, tier, risk.score, 0, "gate");
     emit("challenge", ctx, { reasons: risk.reasons, score: risk.score, tier });
@@ -457,6 +462,7 @@ export function abhi(input = {}) {
       return json(200, { ok: false, retry: next.client });
     }
 
+    shield?.solved(ctx.client);
     emit("pass", ctx, { reasons, score, tier: ch.tier, ms: elapsed, kind: ch.k });
     let ttl = Math.round(cfg.tokenTTL / (1 + ch.su * 2 + (score >= cfg.thresholds.stepUp ? 1 : 0)));
     if (ch.a && shield) ttl = Math.min(ttl, shield.attackPassTTL);
@@ -554,7 +560,7 @@ export function abhi(input = {}) {
 
   // -------------------------------------------------------------- helpers
   function deny(ctx, reason, id = b64u(randomBytes(6))) {
-    if (shield && shield.blocksFlooding()) return json(403, { error: "abhi_blocked", id }, { "x-abhi": "blocked" });
+    if (shield && shield.blocksFlooding()) return dropped(403, undefined, { "x-abhi": "blocked" });
     return blocked.respond(ctx, { id, reason, nonce: b64u(randomBytes(16)), json });
   }
 
@@ -629,11 +635,20 @@ export function abhi(input = {}) {
     });
   }
 
+  // abhi's own files and endpoints are not traffic for the app, either way.
+  function tally(request, path, reply) {
+    if (path !== prefix && !path.startsWith(prefix + "/")) stats?.traffic(request, !reply);
+  }
+
   function webHandler(check) {
     return async (request, info) => {
       const ip = requestIP(request, info), toCtx = () => fromRequest(request, info);
-      if (await flooded(request, ip, request.headers.get("cookie"), toCtx)) return tooMany().toResponse();
+      if (await flooded(request, ip, request.headers.get("cookie"), toCtx)) {
+        stats?.traffic(request, false);
+        return dropped(429, 60).toResponse();
+      }
       const ctx = toCtx(), reply = await check(ctx);
+      tally(request, ctx.url.pathname, reply);
       if (reply) charge(ip, REFUSED_WEIGHT - 1, toCtx);
       else countServed(request, ctx);
       return toResponse(reply);
@@ -647,8 +662,9 @@ export function abhi(input = {}) {
     const secure = https || /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(base.url.hostname) || base.url.hostname.endsWith(".localhost");
     const dest = h.get("sec-fetch-dest");
     const accept = h.get("accept") || "";
+    const prefetch = /prefetch|prerender/i.test(h.get("sec-purpose") || h.get("purpose") || "");
     const navigation = (base.method === "GET" || base.method === "HEAD") &&
-      (dest ? dest === "document" || dest === "iframe" || dest === "frame" : !accept || /text\/html|\*\/\*/.test(accept));
+      (dest ? dest === "document" || dest === "iframe" || dest === "frame" || prefetch : !accept || /text\/html|\*\/\*/.test(accept));
     if (!base.ip && !warnedNoIP) {
       warnedNoIP = true;
       console.warn("[abhi] no client IP: rate limits, bans and IP binding are off. Pass { ip } to guard.fetch().");
@@ -668,6 +684,7 @@ export function abhi(input = {}) {
         // Answered before anything is parsed, and the connection goes too.
         const ip = nodeIP(req), toCtx = () => fromNode(req);
         if (await flooded(req, ip, req.headers.cookie, toCtx)) {
+          stats?.traffic(req, false);
           const session = req.stream?.session; // HTTP/2, which has no such header
           res.writeHead(429, { "retry-after": "60", "content-length": "0", ...(!session && { connection: "close" }) });
           res.end();
@@ -675,6 +692,7 @@ export function abhi(input = {}) {
           return;
         }
         const ctx = toCtx(), reply = await check(ctx);
+        tally(req, ctx.url.pathname, reply);
         if (reply) {
           charge(ip, REFUSED_WEIGHT - 1, toCtx);
           return await sendNode(res, reply);
@@ -882,17 +900,23 @@ function json(status, obj, headers = {}) {
   });
 }
 
-// Deliberately tiny, and it retries by itself.
-function busy(ctx, secs, cookie) {
-  const headers = { "retry-after": String(secs), ...(cookie && { "set-cookie": cookie }) };
-  if (!ctx.navigation) return json(503, { ok: false, r: "busy" }, headers);
-  return new Reply("Busy right now. This page retries by itself.", {
-    status: 503,
+// What a flood gets: no body. Over HTTP/2 a client can refuse to read one, and
+// the server, or the proxy in front, then holds the request in memory.
+function dropped(status, retryAfter, headers) {
+  return new Reply(null, {
+    status,
     headers: {
-      "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex",
-      refresh: String(secs), ...headers,
+      "cache-control": "no-store", "x-robots-tag": "noindex",
+      ...(retryAfter && { "retry-after": String(retryAfter) }), ...headers,
     },
   });
+}
+
+// Deliberately tiny, and it retries by itself.
+function busy(ctx, secs, cookie) {
+  const headers = { ...(cookie && { "set-cookie": cookie }) };
+  if (!ctx.navigation) return json(503, { ok: false, r: "busy" }, { "retry-after": String(secs), ...headers });
+  return dropped(503, secs, { refresh: String(secs), ...headers });
 }
 
 function tooMany() {

@@ -382,8 +382,10 @@ abhi({ secret, shield: { attackAt: 3000, maxNewPerSecond: 500 } });
 | `extraBits` | `2` | how much harder the puzzle gets: each one doubles the work |
 | `attackPassTTL` | `900` | longest a pass can last in attack mode, in seconds |
 | `maxNewPerSecond` | `100` | new visitors in a second before the rest wait in line |
+| `maxUnsolved` | `30` | during attack mode, checking pages one client can be sent in a minute without solving any. After that it gets an empty `429`. |
 
-- **Waiting line.** Visitors over `maxNewPerSecond` get a tiny page that reloads itself after 2 to 5 seconds, and a signed cookie that lets them in through a separate line with 10 times the room. A flood that ignores cookies can't push them out.
+- **Empty answers.** Whatever the shield turns away is answered without a body, so a client that refuses to read can't make your server, or the proxy in front, hold on to it.
+- **Waiting line.** Visitors over `maxNewPerSecond` get an empty answer whose `refresh` header reloads the page after 2 to 5 seconds, and a signed cookie that lets them in through a separate line with 10 times the room. A flood that ignores cookies can't push them out.
 - **Blocked requests** over `maxNewPerSecond` get a one-line answer instead of your full blocked page.
 - **Scripts without a pass** over `maxNewPerSecond` get their `401` without a look at the bans, so they cost a shared store nothing.
 - Counts are per process. Whether attack mode is on is shared through the store.

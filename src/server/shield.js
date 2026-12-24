@@ -10,11 +10,15 @@
 //                  the browsers that wait their turn. That lane is wider:
 //                  a challenge costs us little more than turning someone away,
 //                  and checking the answers has a limit of its own.
+//   unsolved       during attack mode, a client that took `maxUnsolved`
+//                  checking pages in a minute without solving one gets nothing
+//                  more. A solved puzzle clears its count.
 //
 // Counting happens in memory, per instance, so a flood costs no store traffic.
 // Only the "we're under attack" flag is shared through the store.
 
-const DEFAULTS = { attackAt: 600, attackMs: 300_000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100 };
+const DEFAULTS = { attackAt: 600, attackMs: 300_000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100, maxUnsolved: 30 };
+const MAX_CLIENTS = 100_000;
 const FLAG = "sh:attack";
 const REREAD_MS = 2000;
 const TICKET_LANE = 10; // times maxNewPerSecond
@@ -31,6 +35,7 @@ export function createShield(input, store) {
   let minute = 0, inMinute = 0, second = 0, newcomers = 0, returning = 0, blocks = 0, strangers = 0;
   let attack = false, readAt = 0;
   let from = new Map(); // client -> its part of inMinute, so never more than attackAt entries
+  let since = 0, unsolved = new Map(); // client -> checking pages it hasn't answered
 
   const tick = (now) => {
     const s = Math.floor(now / 1000);
@@ -64,6 +69,19 @@ export function createShield(input, store) {
     extraBits: opt.extraBits,
     attackPassTTL: opt.attackPassTTL,
     underAttack,
+    /** Has this client been handed all the unanswered checking pages it gets? */
+    ignoring(who) {
+      return !!who && (unsolved.get(who) || 0) >= opt.maxUnsolved;
+    },
+    /** A checking page went out to `who`. */
+    handed(who) {
+      const now = Date.now();
+      if (now - since >= 60_000 || unsolved.size >= MAX_CLIENTS) { since = now; unsolved = new Map(); }
+      if (who) unsolved.set(who, (unsolved.get(who) || 0) + 1);
+    },
+    solved(who) {
+      unsolved.delete(who);
+    },
     /** Count a blocked request. True: too many right now for the full blocked page. */
     blocksFlooding() {
       tick(Date.now());

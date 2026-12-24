@@ -63,6 +63,7 @@ export interface ShieldOptions {
   extraBits?: number;
   attackPassTTL?: number;
   maxNewPerSecond?: number;
+  maxUnsolved?: number;
 }
 
 export interface Options {

@@ -1,0 +1,74 @@
+#!/usr/sbin/nft -f
+# Firewall for a web server behind Cloudflare.
+# Only lets Cloudflare's addresses reach ports 80 and 443.
+# Everything else on those ports is dropped.
+#
+#   sudo nft -f abhi-cloudflare.nft          load it (safe to repeat)
+#   sudo nft delete table inet abhi_cf       remove it
+#
+# IP ranges from https://www.cloudflare.com/ips/ — check for updates.
+#
+# Don't combine this with abhi.nft (the per-IP rate limits). Behind
+# Cloudflare, every connection comes from Cloudflare's addresses, so
+# per-IP limits would treat all visitors as one.
+#
+# If some hostnames are NOT behind Cloudflare (they resolve to your IP
+# directly), use abhi-mixed.nft instead, which rate-limits non-CF traffic
+# rather than dropping it.
+
+table inet abhi_cf
+delete table inet abhi_cf
+
+table inet abhi_cf {
+	set cf4 {
+		type ipv4_addr
+		flags interval
+		elements = {
+			103.21.244.0/22,
+			103.22.200.0/22,
+			103.31.4.0/22,
+			104.16.0.0/13,
+			104.24.0.0/14,
+			108.162.192.0/18,
+			131.0.72.0/22,
+			141.101.64.0/18,
+			162.158.0.0/15,
+			172.64.0.0/13,
+			173.245.48.0/20,
+			188.114.96.0/20,
+			190.93.240.0/20,
+			197.234.240.0/22,
+			198.41.128.0/17
+		}
+	}
+
+	set cf6 {
+		type ipv6_addr
+		flags interval
+		elements = {
+			2400:cb00::/32,
+			2405:8100::/32,
+			2405:b500::/32,
+			2606:4700::/32,
+			2803:f800::/32,
+			2a06:98c0::/29,
+			2c0f:f248::/32
+		}
+	}
+
+	chain input {
+		type filter hook input priority filter - 5; policy accept;
+
+		# Only filter ports 80 and 443. Other ports (SSH, etc.) are untouched.
+		tcp dport { 80, 443 } jump web
+	}
+
+	chain web {
+		# Allow from Cloudflare.
+		ip saddr @cf4 accept
+		ip6 saddr @cf6 accept
+
+		# Drop everyone else on these ports.
+		drop
+	}
+}

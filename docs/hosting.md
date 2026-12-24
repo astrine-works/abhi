@@ -3,7 +3,7 @@
 How to put abhi on a real server, and keep it up when someone attacks it.
 
 - [Pick a setup](#pick-a-setup)
-- [Behind a proxy or CDN](#behind-a-proxy-or-cdn)
+- [Behind a proxy or CDN](#behind-a-proxy-or-cdn) (includes [Caddy auth gate](#caddy-as-an-auth-gate) and [Behind Cloudflare](#behind-cloudflare))
 - [Straight on the internet](#straight-on-the-internet)
 - [Run it as a service](#run-it-as-a-service)
 - [Firewall rules](#firewall-rules)
@@ -22,6 +22,7 @@ How to put abhi on a real server, and keep it up when someone attacks it.
 | **Cloudflare in front of your server** | Cloudflare handles them | done for you | `trustProxy: "cloudflare"` |
 | **Nginx or Caddy on your server** | up to your host | Caddy: automatic. Nginx: certbot. | `trustProxy: 1`, firewall rules |
 | **Node on its own** | up to your host | you manage certificates | `harden()`, firewall rules |
+| **Caddy auth gate** | up to your host + firewall | Caddy: automatic | `trustProxy: 1`, [auth gate setup](../examples/server/caddy-gate/) |
 
 Whichever you choose, turn on `shield: true`.
 
@@ -112,17 +113,82 @@ example.com {
 
 Caddy sends the right headers and gets a certificate by itself. It has no built-in limit per visitor, so the [firewall rules](#firewall-rules) matter more here. `read_body` also limits how long uploads can take: raise it if visitors send you large files.
 
-### Cloudflare in front of your server
+### Caddy as an auth gate
+
+If you already have sites running behind Caddy and don't want to add abhi to each app, you can run abhi as a separate server and have Caddy check every request against it. Caddy forwards the request to the gate; if the gate says "pass", Caddy sends it to your app. If the gate says "check this browser", Caddy sends that response to the visitor instead.
+
+The full setup is in [`examples/server/caddy-gate/`](../examples/server/caddy-gate/). Here's the short version.
+
+Run the gate on a local port (say 3200). In your Caddyfile, two snippets do the work:
+
+```caddy
+# Check each request against the gate. {args[0]} is a Caddy matcher (or *)
+# that decides which requests are checked.
+(abhi_gate) {
+	reverse_proxy {args[0]} 127.0.0.1:3200 {
+		method GET
+		rewrite /check
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Gate-Uri {http.request.orig_uri}
+		header_up X-Gate-Method {http.request.orig_method}
+		@ok status 204
+		handle_response @ok {
+			# 204 means "let them through". Caddy continues to the next handler.
+		}
+	}
+}
+
+# The gate's own endpoints: panel, verify, challenge assets.
+# These reach the gate directly, without X-Gate-Uri.
+(abhi_endpoints) {
+	reverse_proxy /.abhi/* 127.0.0.1:3200 {
+		header_up -X-Gate-Uri
+		header_up X-Forwarded-For {client_ip}
+	}
+}
+```
+
+Then use them in each site block:
+
+```caddy
+example.com {
+	route {
+		import abhi_endpoints
+		import abhi_gate *
+		reverse_proxy 127.0.0.1:3000
+	}
+}
+```
+
+The gate sees `X-Gate-Uri` and knows it's a check. If the visitor has a valid pass, it returns 204 and Caddy continues to your app. If not, the gate's response (the checking screen, a block, or a rate-limit page) goes straight to the visitor.
+
+To check only some requests (pages but not API calls, say), pass a [named matcher](https://caddyserver.com/docs/caddyfile/matchers) instead of `*`:
+
+```caddy
+@page path /
+import abhi_gate @page
+```
+
+> **⚠️ Never use `unhealthy_request_count` on the gate upstream.** Caddy's `unhealthy_request_count` is a global circuit breaker: once more requests are in-flight to the gate than the limit, Caddy marks the gate unhealthy for **every site on the server**, not just the one being flooded. In a real test, this took a server from handling 15,000 requests a second to 503 for everyone in five seconds. The gate handles load fine without it.
+
+
+### Behind Cloudflare
 
 ```js
 abhi({ secret, shield: true, trustProxy: "cloudflare" });
 ```
 
-Then make sure only Cloudflare can reach your server. Either connect it with a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), or let your firewall accept only [Cloudflare's addresses](https://www.cloudflare.com/ips/). Otherwise attackers go around it, and can fake their address too.
+Then make sure only Cloudflare can reach your server. Either connect it with a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), or set up firewall rules that accept only [Cloudflare's addresses](https://www.cloudflare.com/ips/) on ports 80 and 443. [`examples/server/abhi-cloudflare.nft`](../examples/server/abhi-cloudflare.nft) does this for Linux. Without these rules, attackers who know your server's IP go around Cloudflare entirely. In our test, a direct-IP flood took the server down in 5 seconds; with the firewall rules, the same flood was invisible.
 
-Don't use abhi's firewall rules here. They count connections by address, and all of yours come from Cloudflare.
+Don't use [`examples/server/abhi.nft`](../examples/server/abhi.nft) (the per-IP rate-limit rules) behind Cloudflare. All connections come from Cloudflare's addresses, so the per-IP limits would treat every visitor as one client.
+
+If some of your hostnames are behind Cloudflare and others face the internet directly, use [`examples/server/abhi-mixed.nft`](../examples/server/abhi-mixed.nft) instead. It lets Cloudflare traffic through freely and rate-limits everything else — per IP and globally — so a direct-IP flood can't take down the server while Cloudflare-proxied sites stay fast.
 
 If Nginx is behind Cloudflare as well, use `trustProxy: 2`.
+
+**What abhi handles vs. what Cloudflare handles.** abhi stops bots and small-to-medium floods at your origin. A flood big enough to saturate your uplink, or one routed through Cloudflare's edge, needs Cloudflare's own DDoS protection: [Under Attack Mode](https://developers.cloudflare.com/fundamentals/reference/under-attack-mode/), rate limiting rules, or the WAF.
+
+If a flood comes through Cloudflare (L7 through CF's edges), your server is degraded but stays alive — abhi's shield engages attack mode, rate-limits challenges, and sheds load. We've tested this. To shed it earlier, turn on Cloudflare's rate limiting or Under Attack Mode so the flood is stopped at the edge before it reaches your origin.
 
 ### Other proxies
 
@@ -253,6 +319,9 @@ From the outside in. Each layer is cheaper than the one after it.
 5. **Rate limits and bans** cap how many checks each client gets.
 6. **`shield`** makes new visitors queue, and the puzzle harder. Those it turns away cost a shared store nothing.
 7. **The puzzle** makes every new pass cost real computing time.
+
+A flood that comes through your CDN reaches your server as real HTTP requests from the CDN's own addresses. The firewall can't help, because the addresses are the CDN's. `shield` and `clientLimit` slow it down, but the CDN is doing the TLS work for the attacker. This is where the CDN's own DDoS protection matters.
+
 8. **`passLimit`** caps what a pass is good for.
 
 People who already have a pass skip 5 to 7. Only a [trap-link or hand-set ban](configuration.md#strikes-and-banms) stops them.
@@ -284,6 +353,7 @@ A rough guide for `maxNewPerSecond`: checking one answer takes about 3 ms of pro
 4. **Is it from hosting companies?** Put their ranges in `ranges.datacenter` and set `networks: { datacenter: "block" }`. Few real visitors browse from a server.
 5. **Are bots getting passes?** Look at `pass` events. Raise `pow.bits` by one or two, lower `thresholds.block`, shorten `tokenTTL`. Then change `secret` to cancel the passes they have.
 6. **Is one page expensive, like search?** Give it its own limit with [`guard.api()`](reference.md#guardapioptions).
+7. **Is the flood bypassing your CDN?** Check whether the source addresses in `ss` or your firewall logs are your CDN's or strangers'. If they're strangers, your server's real IP is known. Set up firewall rules to allow only your CDN ([example for Cloudflare](../examples/server/abhi-cloudflare.nft)), and get a new IP if you can.
 
 Changes to options need a restart. Without a shared store, a restart also forgets bans.
 

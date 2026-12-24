@@ -18,16 +18,25 @@ export function createStats() {
   const recent = new Array(RECENT);
   let next = 0;
   const slots = Array.from({ length: SLOTS }, () => ({ id: -1, served: 0, refused: 0 }));
+  const counted = new WeakMap(); // request -> where it was counted as served
 
   return {
+    /**
+     * One request for the traffic chart. Served means it went on to the app;
+     * anything abhi answered itself, a checking page included, is refused.
+     * A request counts once, and a later middleware refusing it moves it over.
+     */
+    traffic(request, served) {
+      const before = counted.get(request);
+      if (before === null || (before && served)) return;
+      const id = Math.floor(Date.now() / SLOT_MS), slot = slots[id % SLOTS];
+      if (slot.id !== id) { slot.id = id; slot.served = 0; slot.refused = 0; }
+      if (before && before.slot.id === before.id) before.slot.served--;
+      slot[served ? "served" : "refused"]++;
+      counted.set(request, served ? { slot, id } : null);
+    },
     add(event) {
       totals[event.type]++;
-      const served = event.type === "challenge" || event.type === "pass" || event.type === "allow";
-      if (served || event.type === "block" || event.type === "fail") {
-        const id = Math.floor(Date.now() / SLOT_MS), slot = slots[id % SLOTS];
-        if (slot.id !== id) { slot.id = id; slot.served = 0; slot.refused = 0; }
-        slot[served ? "served" : "refused"]++;
-      }
       // Ordinary traffic would push everything worth reading out of the list.
       if (event.type === "challenge" || event.type === "pass") return;
       const why = (event.reasons || []).slice(0, 8);

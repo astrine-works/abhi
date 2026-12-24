@@ -1,6 +1,6 @@
 {
   "name": "@astrine-works/abhi",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Memory-hard proof-of-work bot protection: an invisible checking screen and a form captcha that block crawlers, web-filter classifiers, headless browsers and scrapers.",
   "type": "module",
   "main": "./src/server/index.js",

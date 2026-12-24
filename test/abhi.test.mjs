@@ -526,6 +526,36 @@ test("shield: whoever waits with a ticket gets in ahead of a flood", async (t) =
   assert.equal(await visit("198.51.100.2", { cookie }), 503, "tickets expire");
 });
 
+test("shield: a client that never answers is cut off in attack mode, one that solves isn't", async (t) => {
+  t.mock.method(Date, "now", () => 2_000_000_000_000);
+  const g = mk({ shield: { attackAt: 1, maxUnsolved: 3 }, clientLimit: false });
+  await challenge(g, "198.51.100.1");
+  await challenge(g, "198.51.100.2"); // attack mode from here
+  const deaf = "198.51.100.7";
+  for (let i = 0; i < 3; i++) assert.equal((await get(g, "/", navHeaders(), deaf)).status, 403);
+  const cut = await get(g, "/", navHeaders(), deaf);
+  assert.equal(cut.status, 429);
+  assert.equal(cut.body, null);
+
+  const honest = "198.51.100.8";
+  for (let i = 0; i < 6; i++) {
+    const ch = await challenge(g, honest);
+    const res = await post(g, "/.abhi/verify", { t: ch.t, n: solveChallenge(ch), g: encode(cleanSignals(ch), ch) }, honest);
+    assert.ok(res.headers.get("set-cookie"));
+  }
+});
+
+test("panel: only requests that reach the app count as served", async (t) => {
+  t.mock.method(Date, "now", () => 2_000_000_000_000);
+  const g = mk({ panel: { password: PASSWORD }, shield: { maxNewPerSecond: 2 }, clientLimit: 40 });
+  const cookie = await passCookie(g); // its checking page is one refusal
+  assert.equal(await get(g, "/", navHeaders({ cookie })), null);
+  // 1 more checking page, then shed; after the client limit, cut off at the door.
+  for (let i = 0; i < 20; i++) await get(g, "/", navHeaders(), "198.51.100.9");
+  const html = await (await panelPage(g)).text();
+  assert.match(html, /: 1 served, 21 refused"/);
+});
+
 test("shield: a flood of known bots gets a tiny answer", async (t) => {
   t.mock.method(Date, "now", () => 2_000_000_000_000);
   const g = mk({ shield: { maxNewPerSecond: 1 } });
@@ -533,7 +563,7 @@ test("shield: a flood of known bots gets a tiny answer", async (t) => {
   assert.match(await (await bot()).text(), /<html/);
   const second = await bot();
   assert.equal(second.status, 403);
-  assert.ok((await second.text()).length < 100);
+  assert.equal(second.body, null);
 });
 
 test("clientLimit: many passes from one address don't add up", async () => {

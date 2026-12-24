@@ -166,6 +166,7 @@ Members do feel a botnet flood: their median page went from 1ms to about 0.3s wh
 - **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.
 - **On-device filter extensions** read pages after the user is already in. Server-side protection can't stop that.
 - **The filter-vendor IP ranges are best-effort.** Real users behind those vendors' proxies egress from them too, which is why the default is "harder", not "block".
+- **abhi is not a replacement for Cloudflare or any other CDN.** It protects your origin from bots and small-to-medium floods. A flood routed through your CDN reaches your server as real traffic from the CDN's own addresses — no firewall or rate limit on your server can tell it apart. abhi degrades it (shield, shedding, rate limits), but the CDN does the TLS and HTTP work for the attacker. Use the CDN's own DDoS controls (Cloudflare's Under Attack Mode, rate limiting rules, WAF) to stop large floods at the edge.
 
 ## Project layout
 
