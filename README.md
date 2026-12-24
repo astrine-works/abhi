@@ -137,7 +137,7 @@ All runs on one machine (16-core x86, Chrome 150). Bot runs used the real tools 
 | fake Chrome UA over plain HTTP | gets the empty checking page, no content |
 | headless Chrome + spoofed UA | gets the checking page, then blocked by the in-page checks, score 83 |
 | headless Chrome over CDP, Puppeteer-style | blocked, score 110 |
-| puppeteer-extra-plugin-stealth 2.11.2, headless | blocked, score 245 |
+| puppeteer-extra-plugin-stealth 2.11.2 headless | blocked, score 245 |
 | puppeteer-extra-plugin-stealth 2.11.2, headful on a real desktop with a GPU | blocked, score 150: the stealth patches show up as page vs. worker mismatches |
 | real desktop Chrome, no automation | **passes**: score 0, 553ms, no step-up |
 
