@@ -244,7 +244,8 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | reason | points | |
 |---|---|---|
 | `sig:webdriver`, `sig:webdriver-hidden`, `sig:automation:…`, `sig:headless` | blocks | driven by a program |
-| `sig:no-html-dda`, `sig:layout`, `sig:patched-natives` | blocks | not a real browser |
+| `sig:layout:<wrong>-of-<all>` | blocks | the [layout probe](#the-layout-probe): boxes that weren't where a browser puts them. Without numbers: no usable answer. |
+| `sig:no-html-dda`, `sig:patched-natives` | blocks | not a real browser |
 | `sig:csp-ignored` | blocks | the browser ran code a Content Security Policy forbids: a rewriting web proxy, or CSP switched off |
 | `sig:missing`, `sig:malformed` | blocks | broken or made-up report |
 | `sig:realm-mismatch:…`, `sig:gpu-spoofed`, `sig:ua-differs-from-http`, `sig:engine:…` | 50 | the browser lies about itself |
@@ -262,6 +263,18 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | `sig:human-input` | −10 | the mouse, keyboard or touchscreen was used |
 | `pow:too-fast` | 25 | solved faster than a browser can |
 | (each earlier strike) | 10 | |
+
+The browser writes this report itself, so a program that knows what to say can make up all of it except `sig:layout`. The rest catches automated browsers that run abhi's script as it is.
+
+The request is scored again when the answer arrives, and the higher of the two scores counts.
+
+#### The layout probe
+
+Each challenge holds about 20 nested boxes with random CSS: flexbox, grid, floats, wrapping, collapsing margins, vertical text, transforms. The page builds them out of sight, measures them and removes them again, all before the browser paints. The server knows where each one belongs and allows 5 pixels of rounding.
+
+HTTP clients and jsdom can't answer. It isn't proof of a browser: a program with its own CSS engine for these rules passes, and so does an automated browser.
+
+Checked in Chrome 87 and 150, Firefox 78 and 161, and WebKitGTK, at several zoom levels. Older browsers may be blocked. If a real visitor is, look for `sig:layout` in your [log](configuration.md#log).
 
 ### Everything else
 
@@ -372,6 +385,6 @@ For your privacy policy:
 
 The pass holds an expiry date, a tier, and short hashes of the network and user agent.
 
-During a check, the browser reports its user agent, platform, languages, time zone, screen size, graphics card and similar details. abhi scores that report and then drops it: it's only kept if your `log` keeps it, and the log only gets the reasons. Nothing goes to us or anyone else.
+During a check, the browser reports its user agent, platform, languages, time zone, screen size, graphics card and similar details, and where it put the boxes of the [layout probe](#the-layout-probe). abhi scores that report and then drops it: it's only kept if your `log` keeps it, and the log only gets the reasons. Nothing goes to us or anyone else.
 
 With [`detectFilters`](configuration.md#detectfilters) the report also lists the web filter extensions found. They're added to anonymous totals. With the [`panel`](configuration.md#panel), the last 50 refusals (address, path, user agent) are kept in memory.

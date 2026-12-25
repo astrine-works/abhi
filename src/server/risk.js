@@ -5,10 +5,16 @@
 //   signalRisk():  runs on /verify. Looks at the environment report the
 //                  challenge script collected inside the browser.
 //
+// The report is whatever the client says it is. Everything in it can be made up
+// by a program that knows what to say, and only catches those that don't bother,
+// such as automated browsers that run our script as it is. The exception is
+// `sig:layout`: that one has to be worked out (see probe.js).
+//
 // Scores add up; `block` short-circuits. Each finding is recorded as a short
 // reason string so decisions are explainable in logs.
 
 import { classifyUA, MAX_UA } from "./bots.js";
+import { wrongBoxes } from "./probe.js";
 
 export function parseUA(ua = "") {
   ua = ua.slice(0, MAX_UA);
@@ -121,7 +127,8 @@ const MAX_SIGNAL_SIZE = 16 * 1024;
 const short = (v) => String(v).slice(0, 40).replace(/[^\w .:/@$-]/g, "?");
 const names = (list) => list.slice(0, 4).map((v) => short(v)).join(",");
 
-export function signalRisk(sig, ctx, ch) {
+/** `boxes`: where the layout probe's boxes should be. */
+export function signalRisk(sig, ctx, boxes) {
   const out = { score: 0, reasons: [], block: null };
   const add = (n, why) => { out.score += n; out.reasons.push(why); };
   const block = (why) => { out.block = out.block || why; out.reasons.push(why); };
@@ -134,15 +141,16 @@ export function signalRisk(sig, ctx, ch) {
   const p = parseUA(httpUA);
   const ua = String(sig.ua || "");
 
-  // --- definitive: these only happen under automation / fake DOMs ---------
+  // --- definitive: only under automation, fake DOMs or rewriting proxies ---
   if (Array.isArray(sig.auto) && sig.auto.length) block(`sig:automation:${names(sig.auto)}`);
   if (sig.wd === true) block("sig:webdriver");
   if (sig.all !== true) block("sig:no-html-dda"); // document.all quirk: jsdom, happy-dom, linkedom...
-  // No real layout engine. Not exact: scaled or zoomed screens snap the probe's 1px borders to device pixels.
-  if (!(Math.abs(sig.lay - (ch.lw + 2 * ch.lp + 2)) <= 8)) block("sig:layout");
+  const wrong = wrongBoxes(boxes, sig.box); // no layout engine, or a guess
+  if (wrong !== 0) block(wrong === null ? "sig:layout" : `sig:layout:${wrong}-of-${boxes.length / 4}`);
   if (/headless/i.test(ua) || (sig.uad && JSON.stringify(sig.uad.b || "").match(/headless/i))) block("sig:headless");
   if (sig.nat === false) block("sig:patched-natives");
   if (sig.rwd === true) block("sig:webdriver-hidden"); // true in a clean realm, hidden in the page
+  if (sig.csp === true) block("sig:csp-ignored"); // a web proxy, or CSP switched off
   if (Array.isArray(sig.rlm) && sig.rlm.length) add(50, `sig:realm-mismatch:${names(sig.rlm)}`);
 
   // --- strong: identity inconsistencies -----------------------------------

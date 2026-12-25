@@ -111,6 +111,9 @@ import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
     for (let attempt = 0; attempt < 3; attempt++) {
       const data = await round(ch);
       if (data.ok) {
+        // For a CDN that strips Set-Cookie. Where the HttpOnly one arrived, the
+        // browser ignores this.
+        document.cookie = data.cookie;
         if (probe) try { localStorage.setItem(counted, Date.now()); } catch {}
         shutdown();
         input.stop();

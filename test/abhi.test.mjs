@@ -18,10 +18,18 @@ import { harden } from "../src/server/node.js";
 import { createScrypt, leadingZeroBits, powInput } from "../src/shared/pow.js";
 import { maskSignals } from "../src/shared/mask.js";
 import { createRangeSet, networkKey, parseIP } from "../src/server/ip.js";
+import { createProbe } from "../src/server/probe.js";
 
 const CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ORIGIN = "http://localhost:8787";
 const IP = "203.0.113.9";
+const SECRET = "test-secret-0123456789";
+
+// What a browser measures. Only whoever has the secret can tell without one.
+function boxesFor(cfg) {
+  const { id } = JSON.parse(Buffer.from(cfg.t.split(".")[0], "base64url"));
+  return createProbe(crypto.createHmac("sha256", SECRET).update(`probe.${id}`).digest()).boxes;
+}
 
 const navHeaders = (extra = {}) => ({
   "user-agent": CHROME,
@@ -42,7 +50,7 @@ const cleanSignals = (cfg) => ({
   wd: false, sc: true, uad: { b: ["Google Chrome/131", "Chromium/131", "Not_A Brand/24"], m: false, p: "Windows" },
   scr: [1920, 1080, 1920, 1040, 1920, 1040, 1920, 960, 1, 24], plg: 5, mime: 2,
   gl: ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
-  auto: [], cdp: false, perm: false, tamp: [], nat: true, chr: true, all: true, lay: cfg.lw + 2 * cfg.lp + 2,
+  auto: [], cdp: false, perm: false, tamp: [], nat: true, chr: true, all: true, box: boxesFor(cfg),
   eng: "blink", fr: false, hl: 2, ref: false, wua: CHROME, wpl: "Win32", whc: 8, wlang: "en-US,en", ev: 3,
 });
 
@@ -70,7 +78,7 @@ function configFrom(html) {
 }
 
 const easy = { N: 16, r: 1, count: 4, bits: [2, 3, 4] };
-const mk = (opts = {}) => abhi({ secret: "test-secret-0123456789", pow: easy, ...opts });
+const mk = (opts = {}) => abhi({ secret: SECRET, pow: easy, ...opts });
 const get = (g, path, headers = navHeaders(), ip = IP) => g.fetch(new Request(ORIGIN + path, { headers }), { ip });
 const post = (g, path, body, ip = IP, extra = {}) => g.fetch(new Request(ORIGIN + path, {
   method: "POST", body: JSON.stringify(body),
@@ -186,7 +194,7 @@ test("tampered challenge is rejected", async () => {
 
 test("automation signals block and send the browser to the blocked screen", async () => {
   const g = mk();
-  for (const patch of [{ wd: true }, { all: false }, { lay: 0 }, { auto: ["__pwInitScripts"] }]) {
+  for (const patch of [{ wd: true }, { all: false }, { box: [] }, { auto: ["__pwInitScripts"] }]) {
     const ip = "198.51.100." + Math.floor(Math.random() * 200);
     const cfg = await challenge(g, ip);
     const sig = { ...cleanSignals(cfg), ...patch };
@@ -206,7 +214,7 @@ test("suspicious-but-not-definitive signals get a harder step-up puzzle", async 
   assert.equal(data.ok, false);
   assert.ok(data.retry, "step-up challenge issued");
   assert.ok(data.retry.b > cfg.b);
-  const ok = await (await post(g, "/.abhi/verify", { t: data.retry.t, n: solveChallenge(data.retry), g: encode({ ...sig, lay: data.retry.lw + 2 * data.retry.lp + 2 }, data.retry) })).json();
+  const ok = await (await post(g, "/.abhi/verify", { t: data.retry.t, n: solveChallenge(data.retry), g: encode({ ...sig, box: boxesFor(data.retry) }, data.retry) })).json();
   assert.equal(ok.ok, true, JSON.stringify(ok));
 });
 
@@ -1218,4 +1226,55 @@ test("WASM scrypt matches native scrypt", async () => {
       assert.deepEqual(Buffer.from(fn(p, seed)), crypto.scryptSync(p, seed, 32, { N, r, p: 1 }));
     }
   }
+});
+
+// A GET from the page's own script, as sent when a CDN doesn't deliver its POST.
+const viaGet = (g, path, body, extra = {}) => g.fetch(new Request(ORIGIN + path, {
+  headers: navHeaders({
+    accept: "*/*", "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty",
+    ...(body !== undefined && { "x-abhi-body": JSON.stringify(body) }), ...extra,
+  }),
+}), { ip: IP });
+
+test("an answer is accepted by GET, for a CDN that doesn't deliver POSTs", async () => {
+  const g = mk();
+  const cfg = await challenge(g);
+  const answer = { t: cfg.t, n: solveChallenge(cfg), g: encode(cleanSignals(cfg), cfg) };
+  assert.equal((await viaGet(g, "/.abhi/verify/x1", undefined)).status, 404, "a link or <img> can't send one");
+  assert.equal((await viaGet(g, "/.abhi/verify/x2", answer, { "sec-fetch-site": "cross-site" })).status, 403);
+  const res = await viaGet(g, "/.abhi/verify/x3", answer);
+  const data = await res.json();
+  assert.equal(data.ok, true, JSON.stringify(data));
+  // The body carries the cookie too, for a CDN that strips Set-Cookie.
+  assert.equal(await get(g, "/page", navHeaders({ cookie: data.cookie.split(";")[0] })), null);
+  const widget = await viaGet(g, "/.abhi/challenge/x4", {});
+  assert.equal((await widget.json()).ok, true);
+});
+
+test("a CDN that sends the origin's name as Host doesn't fail verification", async () => {
+  const g = mk();
+  const cfg = await challenge(g);
+  const answer = { t: cfg.t, n: solveChallenge(cfg), g: encode(cleanSignals(cfg), cfg) };
+  const res = await post(g, "/.abhi/verify", answer, IP, { origin: "https://zone.b-cdn.net" });
+  assert.equal(res.status, 200);
+});
+
+test("a browser that no longer enforces CSP is blocked", async () => {
+  const g = mk();
+  const cfg = await challenge(g);
+  const res = await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode({ ...cleanSignals(cfg), csp: true }, cfg) });
+  assert.equal(res.status, 403);
+  assert.equal(res.headers.get("set-cookie"), null);
+});
+
+test('trustProxy "bunny" binds a pass to the visitor, not to the edge that relayed it', async () => {
+  const g = mk({ trustProxy: "bunny" });
+  const from = (edge, extra) => ({ headers: navHeaders({ "x-real-ip": IP, "x-forwarded-for": `${IP}, ${edge}`, ...extra }), edge });
+  const send = ({ headers, edge }, path, init = {}) => g.fetch(new Request(ORIGIN + path, { ...init, headers }), { remoteAddress: edge });
+  const cfg = configFrom(await (await send(from("198.51.100.7"), "/")).text());
+  const body = JSON.stringify({ t: cfg.t, n: solveChallenge(cfg), g: encode(cleanSignals(cfg), cfg) });
+  const res = await send(from("192.0.2.9", { "sec-fetch-site": "same-origin", "sec-fetch-dest": "empty" }), "/.abhi/verify", { method: "POST", body });
+  assert.equal(res.status, 200);
+  const cookie = res.headers.get("set-cookie").split(";")[0];
+  assert.equal(await send(from("203.0.113.200", { cookie }), "/page"), null);
 });

@@ -17,19 +17,28 @@ export function b64u(bytes) {
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-// POST to an abhi endpoint. A server under attack answers 503 and says when to
+// POST to an abhi endpoint. A CDN in front may not get a POST through: Bunny
+// with an http:// origin URL redirects it to the origin's own address, and pull
+// zones can refuse it. It then goes as a GET, with the body in a header, to a
+// path no cache has seen. A server under attack answers 503 and says when to
 // come back: keep the solved puzzle and try again.
 export async function post(url, body) {
-  for (let i = 0; ; i++) {
-    const res = await fetch(url, {
-      method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-    });
-    if (res.status !== 503 || i === 10) {
-      try { return await res.json(); } catch { return {}; }
-    }
+  const json = JSON.stringify(body);
+  let get = false;
+  const send = () => (get
+    ? fetch(`${url}/${Math.random().toString(36).slice(2)}`, { credentials: "same-origin", cache: "no-store", headers: { "x-abhi-body": json } })
+    : fetch(url, { method: "POST", redirect: "manual", credentials: "same-origin", headers: { "content-type": "application/json" }, body: json }));
+  let res = await send();
+  if (res.type === "opaqueredirect" || ((res.status === 403 || res.status === 405) && !/json/.test(res.headers.get("content-type")))) {
+    get = true;
+    res = await send();
+  }
+  for (let i = 0; res.status === 503 && i < 10; i++) {
     const wait = (+res.headers.get("retry-after") || 1) * 1000;
     await new Promise((r) => setTimeout(r, wait + Math.random() * 500));
+    res = await send();
   }
+  try { return await res.json(); } catch { return {}; }
 }
 
 let pool = null;

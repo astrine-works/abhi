@@ -17,13 +17,14 @@ import { createServer, request } from "node:http";
 import { connect } from "node:net";
 import { readFileSync } from "node:fs";
 import { cpus } from "node:os";
-import { scryptSync } from "node:crypto";
+import { createHmac, scryptSync } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const ROOT = process.env.ABHI_ROOT || fileURLToPath(new URL("..", import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
 const SECS = +process.env.SECS || 12;
 const HOST = "198.18.0.1", PORT = 8080;
+const SECRET = "flood-test-secret-0123456789";
 const WORKERS = Math.max(1, Math.min(6, cpus().length - 3));
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 const HEADERS = {
@@ -71,7 +72,7 @@ function http(method, path, { from, headers = HEADERS, body, timeout = 5000 } = 
 }
 
 let tools;
-const loadTools = async () => (tools ??= { ...(await import(`${ROOT}/src/shared/pow.js`)), ...(await import(`${ROOT}/src/shared/mask.js`)) });
+const loadTools = async () => (tools ??= { ...(await import(`${ROOT}/src/shared/pow.js`)), ...(await import(`${ROOT}/src/shared/mask.js`)), ...(await import(`${ROOT}/src/server/probe.js`).catch(() => ({}))) });
 const challengeIn = (html) => { const m = /id="abhi-d">(.*?)<\/script>/.exec(html || ""); return m && JSON.parse(m[1]); };
 
 function answer(ch, honest) {
@@ -82,10 +83,13 @@ function answer(ch, honest) {
     while (honest && tools.leadingZeroBits(scryptSync(tools.powInput(seed, i, x), seed, 32, { N: ch.n, r: ch.r, p: 1 })) < ch.b) x++;
     n.push(x);
   }
+  // Stands in for the browser. Only possible with the secret; 0.6.0 and older have no probe.
+  const { id } = JSON.parse(Buffer.from(ch.t.split(".")[0], "base64url"));
+  const box = honest && tools.createProbe?.(createHmac("sha256", SECRET).update(`probe.${id}`).digest()).boxes;
   const sig = {
     ua: UA, pl: "Win32", lang: ["en-US", "en"], tz: "Europe/Paris", hc: 8, wd: false, sc: true, uad: { b: ["Google Chrome/150"], m: false },
     scr: [1920, 1080, 1920, 1040, 1920, 1040, 1920, 960, 1, 24], plg: 5, gl: ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA)"], auto: [], cdp: false,
-    perm: false, tamp: [], nat: true, chr: true, all: true, lay: ch.lw + 2 * ch.lp + 2, eng: "blink", fr: false, hl: 2, wua: UA, ev: 3,
+    perm: false, tamp: [], nat: true, chr: true, all: true, box, lay: ch.lw + 2 * ch.lp + 2, eng: "blink", fr: false, hl: 2, wua: UA, ev: 3,
   };
   return JSON.stringify({ t: ch.t, n, g: Buffer.from(tools.maskSignals(Buffer.from(JSON.stringify(sig)), seed)).toString("base64url") });
 }
@@ -115,7 +119,7 @@ async function enter(from, giveUpMs = 25_000) {
 const roles = {
   async target() {
     const { abhi } = await import(`${ROOT}/src/server/index.js`);
-    const guard = abhi({ secret: "flood-test-secret-0123456789", shield: true, pow: { bits: [+process.env.BITS, +process.env.BITS, +process.env.BITS] } });
+    const guard = abhi({ secret: SECRET, shield: true, pow: { bits: [+process.env.BITS, +process.env.BITS, +process.env.BITS] } });
     const protect = guard.node();
     let served = 0, sockets = 0;
     const page = "x".repeat(20_000);

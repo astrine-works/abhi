@@ -1,3 +1,5 @@
+import { measure } from "./probe.js";
+
 // Environment report. Every probe is wrapped so a hostile or broken
 // environment produces a *signal*, never an exception that stalls the page.
 
@@ -130,6 +132,43 @@ async function permissions() {
   }, false);
 }
 
+// A web proxy that rewrites pages has to get rid of their Content Security
+// Policy to run its own script in them (dynamo and friends drop the header and
+// disarm the <meta>). So give a frame a policy that forbids eval, and try it.
+// The frame carries its own <meta>: no CDN or host page can take it away.
+// true: eval ran anyway. null: couldn't tell.
+function cspIgnored() {
+  return new Promise((resolve) => {
+    let frame, timer;
+    const done = (v) => {
+      clearTimeout(timer);
+      safe(() => frame.remove());
+      resolve(v);
+    };
+    try {
+      frame = document.createElement("iframe");
+      frame.style.display = "none";
+      frame.setAttribute("aria-hidden", "true");
+      frame.srcdoc = `<meta http-equiv="Content-Security-Policy" content="script-src 'none'">`;
+      frame.onload = () => {
+        const w = safe(() => frame.contentWindow, null);
+        // Only the srcdoc page has the policy: an about:blank would inherit ours, or none.
+        if (safe(() => w.document.URL, "") !== "about:srcdoc") return done(null);
+        try {
+          w.eval("1");
+          done(true);
+        } catch {
+          done(false);
+        }
+      };
+      document.documentElement.appendChild(frame);
+      timer = setTimeout(done, 2000, null);
+    } catch {
+      done(null); // Trusted Types on the host page, say
+    }
+  });
+}
+
 // Returns [pageRealm, cleanRealm] renderer strings. A stealth kit that
 // fakes the GPU only fakes the first.
 function webgl(cleanGetParam) {
@@ -167,19 +206,8 @@ function htmlDDA() {
   return safe(() => typeof document.all === "undefined" && document.all !== undefined && document.all.length > 0, false);
 }
 
-// A real layout engine computes box sizes; DOM emulators report 0.
-function layout(w, p) {
-  return safe(() => {
-    const el = document.createElement("div");
-    el.style.cssText = `position:absolute;visibility:hidden;left:-9999px;top:0;box-sizing:content-box;width:${w}px;padding:0 ${p}px;border:1px solid transparent`;
-    document.body.appendChild(el);
-    const v = el.offsetWidth;
-    el.remove();
-    return v;
-  }, -1);
-}
-
 export async function collectSignals(cfg, worker) {
+  const csp = cspIgnored();
   const n = navigator, w = window, s = screen;
   const tamp = tampered();
   const [glPage, glClean] = webgl(tamp.getParam);
@@ -206,13 +234,14 @@ export async function collectSignals(cfg, worker) {
     auto: automation(),
     cdp: devtools(),
     perm: await permissions(),
+    csp: await csp,
     tamp: tamp.list,
     nat: tamp.native,
     rlm: tamp.realm,
     rwd: tamp.cleanWebdriver,
     chr: safe(() => typeof w.chrome === "object" && w.chrome !== null, false),
     all: htmlDDA(),
-    lay: layout(cfg.lw, cfg.lp),
+    box: safe(() => measure(cfg.d), null),
     eng: engine([null]),
     fr: safe(() => w.self !== w.top, true),
     // [pointer:fine, hover:hover, any-pointer:none]: headless has no pointing device at all.

@@ -261,7 +261,7 @@ What a pass is tied to, so a copied cookie doesn't work elsewhere. It's always t
 
 Name of the pass cookie. A second one, `<name>_wait`, holds a visitor's place in line during a flood. Change it if two guarded apps share a host name.
 
-Both are `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` over HTTPS. They have no `Domain`, so `www.example.com` and `api.example.com` each need their own pass.
+Both are `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` over HTTPS. If a CDN strips `Set-Cookie`, the checking page sets the pass itself, and that one can't be `HttpOnly`. They have no `Domain`, so `www.example.com` and `api.example.com` each need their own pass.
 
 ### `prefix`
 

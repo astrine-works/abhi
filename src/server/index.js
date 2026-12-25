@@ -33,6 +33,7 @@ import {
 } from "./crypto.js";
 import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./ip.js";
 import { renderChallenge } from "./page.js";
+import { createProbe } from "./probe.js";
 import { createBlocked } from "./blocked.js";
 import { createShield } from "./shield.js";
 import { createClientLimit, siteOf } from "./flood.js";
@@ -355,8 +356,12 @@ export function abhi(input = {}) {
       }
       return new Reply("not found", { status: 404, headers: { "content-type": "text/plain", "x-robots-tag": "noindex" } });
     }
-    if (sub === "/challenge" && ctx.method === "POST") return widgetChallenge(ctx, key);
-    if (sub === "/verify" && ctx.method === "POST") return verify(ctx, key);
+    // A CDN in front may not deliver a POST. The page then sends a GET, with the
+    // body in a header that another site can't set, to "/verify/<random>".
+    const action = ctx.method === "POST" ? sub
+      : ctx.method === "GET" && ctx.headers.get("x-abhi-body") !== null ? sub.slice(0, sub.lastIndexOf("/")) : "";
+    if (action === "/challenge") return widgetChallenge(ctx, key);
+    if (action === "/verify") return verify(ctx, key);
     if (panel && sub === "/panel" && ctx.method === "GET") return showPanel(ctx, key);
     return new Reply("not found", { status: 404, headers: { "content-type": "text/plain" } });
   }
@@ -398,7 +403,7 @@ export function abhi(input = {}) {
 
     let body;
     try {
-      const raw = await ctx.readBody(64 * 1024);
+      const raw = ctx.method === "GET" ? ctx.headers.get("x-abhi-body") : await ctx.readBody(64 * 1024);
       body = JSON.parse(raw);
     } catch {
       return json(400, { ok: false, r: "bad-request" });
@@ -409,7 +414,13 @@ export function abhi(input = {}) {
     // Junk stops above, without costing the store anything.
     if (await overLimit(ctx, "rv", cfg.rateLimit.verifies)) return tooMany();
     if (await banned(ctx)) return json(403, { ok: false, r: "banned", to: blocked.url(b64u(randomBytes(6)), "ban") });
+    // Judged again: the page and the answer to it may come from different programs.
+    const risk = requestRisk(ctx, rcfg);
+    if (risk.verdict === "block" || risk.verdict === "verify") return fail(ctx, 403, "blocked", risk.reasons);
+    ch.sr = Math.max(ch.sr, risk.score);
     if (ch.e < t0) return renew(ctx, key, ch);
+    // From another release, while instances are being updated. The page reloads.
+    if (ch.v !== ASSET_VERSION) return fail(ctx, 403, "binding");
     // Before the challenge is spent: the browser sends the same answer again.
     if (proving >= MAX_PROVING) return busy(ctx, 1);
     proving++;
@@ -425,9 +436,10 @@ export function abhi(input = {}) {
 
     // Environment report.
     const sig = decodeSignals(body.g, unb64u(ch.s));
+    const { boxes } = createProbe(await probeSeed(key, ch.id));
     let srisk;
     try {
-      srisk = signalRisk(sig, ctx, ch);
+      srisk = signalRisk(sig, ctx, boxes);
     } catch {
       // The report is attacker-authored: wrong-typed fields must not be a 500.
       return fail(ctx, 403, "blocked", ["sig:malformed"], true, undefined, "env");
@@ -476,9 +488,9 @@ export function abhi(input = {}) {
       filters.record(null, sig.ext, { chromeOs: parseUA(ctx.headers.get("user-agent") || "").os === "chromeos" });
     }
     const token = await issueToken(key, ctx, ch.tier, ttl);
-    return json(200, { ok: true }, {
-      "set-cookie": `${cfg.cookie}=${token}; Path=/; Max-Age=${ttl}; HttpOnly; SameSite=Lax${ctx.https ? "; Secure" : ""}`,
-    });
+    const cookie = `${cfg.cookie}=${token}; Path=/; Max-Age=${ttl}; SameSite=Lax${ctx.https ? "; Secure" : ""}`;
+    // In the body too, for the page to set itself: some CDNs strip Set-Cookie.
+    return json(200, { ok: true, cookie }, { "set-cookie": `${cookie}; HttpOnly` });
   }
 
   async function fail(ctx, status, r, reasons = [], strike = false, score, code) {
@@ -497,11 +509,8 @@ export function abhi(input = {}) {
 
   // A stale challenge earns a fresh look, not a free renewal of its old score.
   async function renew(ctx, key, ch) {
-    const risk = requestRisk(ctx, rcfg);
-    if (risk.verdict === "block" || risk.verdict === "verify") return fail(ctx, 403, "blocked", risk.reasons);
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
-    const score = Math.max(ch.sr, risk.score);
-    const next = await issueChallenge(key, ctx, Math.max(ch.tier, tierFor(score)), score, ch.su, ch.k);
+    const next = await issueChallenge(key, ctx, Math.max(ch.tier, tierFor(ch.sr)), ch.sr, ch.su, ch.k);
     return json(410, { ok: false, r: "expired", retry: next.client });
   }
 
@@ -510,6 +519,9 @@ export function abhi(input = {}) {
   }
 
   // ----------------------------------------------------------- challenges
+  // Not in the challenge itself, which anyone can read: whoever has it has the answer.
+  const probeSeed = (key, id) => hmac(key, `probe.${id}`);
+
   async function issueChallenge(key, ctx, tier, serverScore, stepUps, kind) {
     const { N, r, count, bits } = cfg.pow;
     const now = Date.now();
@@ -517,13 +529,13 @@ export function abhi(input = {}) {
     const attack = !!shield && (await shield.underAttack());
     const b = Math.min(24, bits[Math.min(tier, bits.length - 1)] + (attack ? shield.extraBits : 0));
     const ch = {
-      v: 1, id, k: kind, s: b64u(randomBytes(16)), t: now, e: now + cfg.challengeTTL * 1000,
+      v: ASSET_VERSION, id, k: kind, s: b64u(randomBytes(16)), t: now, e: now + cfg.challengeTTL * 1000,
       n: N, r, c: count, b, tier, sr: serverScore, su: stepUps, a: attack ? 1 : 0,
       nk: await bindHash(ctx), uh: await uaHash(ctx),
-      lw: randomInt(24, 180), lp: randomInt(1, 9),
     };
     const t = await seal(key, "chl", ch);
-    const client = { t, s: ch.s, n: N, r, c: count, b, lw: ch.lw, lp: ch.lp, p: prefix, v: ASSET_VERSION };
+    const { tree } = createProbe(await probeSeed(key, id));
+    const client = { t, s: ch.s, n: N, r, c: count, b, d: tree, p: prefix, v: ASSET_VERSION };
     if (filters && kind === "gate") client.x = 1;
     return { id, tier, client };
   }
@@ -565,8 +577,10 @@ export function abhi(input = {}) {
   }
 
   function sameOrigin(ctx) {
+    // The browser's own verdict, which no script can forge. It also holds behind
+    // a CDN that sends the origin's name as Host, where Origin and ours differ.
     const site = ctx.headers.get("sec-fetch-site");
-    if (site && site !== "same-origin") return false;
+    if (site) return site === "same-origin";
     const origin = ctx.headers.get("origin");
     if (origin) {
       try {
@@ -829,7 +843,7 @@ function validate(cfg) {
   if (!(cfg.clientLimit === false || cfg.clientLimit >= 1)) throw new Error("abhi: clientLimit must be a number of requests per minute, or false");
   // "false" from an environment variable is truthy, and would let anyone write their own address.
   const t = cfg.trustProxy;
-  if (!(t === false || t === true || t === "cloudflare" || (Number.isInteger(t) && t >= 0))) throw new Error('abhi: trustProxy must be false, true, a number of proxies or "cloudflare"');
+  if (!(t === false || t === true || t === "cloudflare" || t === "bunny" || (Number.isInteger(t) && t >= 0))) throw new Error('abhi: trustProxy must be false, true, a number of proxies, "cloudflare" or "bunny"');
   const known = (name, object, keys) => {
     for (const k of Object.keys(object)) if (!keys.includes(k)) throw new Error(`abhi: unknown ${name}.${k}`);
   };
@@ -871,6 +885,8 @@ function clientIP(headers, remote, trust) {
 
 function forwardedIP(headers, trust) {
   if (trust === "cloudflare") return headers.get("cf-connecting-ip");
+  // Bunny sets it on every request, and proxies behind it pass it on.
+  if (trust === "bunny") return headers.get("x-real-ip");
   const xff = (headers.get("x-forwarded-for") || "").split(",").map((s) => s.trim()).filter(Boolean);
   // Count from the right: only what our own proxies appended is real, anything
   // further left is whatever the client chose to send. `true` means one proxy.

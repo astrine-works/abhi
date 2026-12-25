@@ -15,6 +15,7 @@
 - **Search engines still find you.** Google, Bing and others are let in after a DNS check proves it's really them. [Turn it off](docs/configuration.md#allowsearchengines) for private sites.
 - **Proof of work that browsers solve at native speed.** scrypt in a WASM module that abhi assembles at runtime. Native solvers get no speed edge.
 - **Sees through automation.** Puppeteer, Playwright, Selenium, jsdom and the puppeteer-extra stealth plugin get caught by in-page checks.
+- **Stops rewriting web proxies.** Service-worker proxies such as dynamo have to drop your Content Security Policy, and the checking screen notices.
 - **Knows the filters.** Securly, Deledao, GoGuardian, Lightspeed, Cisco, Zscaler, Fortiguard, iboss and dozens more are blocked on sight.
 - **Holds up in a flood.** Per-client limits, a waiting line for new visitors, and connection-level protection for Node servers with no CDN in front.
 - **A panel.** See what's being refused and why at `/.abhi/panel`, and optionally [which web filters your visitors have](docs/configuration.md#detectfilters).
@@ -107,6 +108,7 @@ Seven layers, cheapest first. A request has to clear all of them.
    - **clean-realm reads**: a fresh iframe's native getters, called on the page's own `navigator` and WebGL objects, see through JS-level spoofing, including a patched `toString`
    - the worker's own view of the GPU and `navigator`, since automation init-scripts don't reach workers
    - no pointer device, software GPU, headless screen defaults
+   - a frame with its own Content Security Policy, which a rewriting web proxy has to disarm
 6. **Proof of work.** `scrypt(N=1024, r=1)` costs 128KB of memory per attempt, split into 16 sub-puzzles so solve time stays predictable. Memory-hard work also shrinks the edge GPUs have. Difficulty adapts to risk: clean browsers get the easy tier, and suspicious ones get stepped up to a harder puzzle instead of a false block.
 7. **Aftercare.** Tokens are signed, stateless, and bound to the network (/24 or /48) and the UA. Challenges are single use with replay protection. Rate limits, strike-based bans and an invisible `nofollow` honeypot link (which bans link-following crawlers) round it out.
 
@@ -161,7 +163,7 @@ Members do feel a botnet flood: their median page went from 1ms to about 0.3s wh
 
 - **abhi is not network-level DDoS protection.** The rate limits, shield, `harden` and firewall rules handle floods that reach your server. A flood bigger than your uplink is decided before that, and no software on the server can change it. Use a host with DDoS filtering, or a CDN.
 - **A big enough botnet still wins.** Request floods are bounded per address, so the attacker needs more addresses. Thousands of machines that each behave like a browser are, one by one, indistinguishable from a crowd.
-- **The environment report is client-side.** A bot author who reverse-engineers abhi and forges a clean report can pass. So can someone driving a real, headed browser on residential IPs. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
+- **The environment report is client-side.** Everything in it can be forged except the [layout probe](docs/reference.md#the-layout-probe), which has to be computed. That stops plain scripts and jsdom, not a bot author who reads the source: a purpose-built CSS engine of about a hundred lines passes. So does a real, headed browser driven by a program, with a few lines of code. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
 - **Headful Chrome driven over CDP without stealth patches,** on a real desktop with a GPU, only trips the CDP probe. It gets the harder puzzle, not a block. The same goes for a real person with DevTools open.
 - **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.
 - **On-device filter extensions** read pages after the user is already in. Server-side protection can't stop that.
@@ -182,7 +184,7 @@ test/         node:test suite
 
 ## Develop
 
-Rebundle the browser code into `src/server/assets.js` after changing `src/client` or `src/shared` (needs [Bun](https://bun.sh)):
+Rebundle the browser code into `src/server/assets.js` after changing `src/client`, `src/shared` or `src/server/probe.js` (needs [Bun](https://bun.sh)):
 
 ```bash
 bun scripts/build.mjs
@@ -192,6 +194,12 @@ Run the tests:
 
 ```bash
 npm test
+```
+
+After changing the layout probe, open this in every browser you can get (a wrong answer is a blocked visitor):
+
+```bash
+node scripts/probe.mjs
 ```
 
 Attack it. Everything stays inside a private network namespace on your machine (Linux only, [more](docs/hosting.md#test-it-yourself)):

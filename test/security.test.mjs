@@ -48,19 +48,23 @@ test("an exempted folder can't be left through an encoded slash", async () => {
 });
 
 // A clean report from a real browser with this User-Agent.
-function report(ua, extra = {}, ch = { lw: 100, lp: 4 }) {
+const BOXES = [10, 20, 300, 40, -5.25, 60, 70, 80];
+function report(ua, extra = {}) {
   const sig = {
     ua, pl: "Win32", lang: ["en-US"], tz: "Europe/Paris", hc: 8, scr: [1920, 1080, 1920, 1040, 1920, 1040, 1920, 960],
-    plg: 5, gl: ["Google Inc.", "ANGLE (NVIDIA)"], chr: true, all: true, nat: true, eng: "blink", lay: ch.lw + 2 * ch.lp + 2, ...extra,
+    plg: 5, gl: ["Google Inc.", "ANGLE (NVIDIA)"], chr: true, all: true, nat: true, eng: "blink", box: BOXES, ...extra,
   };
-  return signalRisk(sig, { headers: new Headers({ "user-agent": ua }) }, ch);
+  return signalRisk(sig, { headers: new Headers({ "user-agent": ua }) }, BOXES);
 }
 const CHROME = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 test("a scaled or zoomed screen isn't mistaken for a missing layout engine", () => {
-  // 150% scaling snaps the 1px borders and measures a pixel short; extreme zoom-out measures over.
-  for (const off of [-1, 1, 2]) assert.equal(report(CHROME, { lay: 110 + off }).block, null, `off by ${off}`);
-  for (const lay of [0, -1, undefined, "110px"]) assert.equal(report(CHROME, { lay }).block, "sig:layout", String(lay));
+  // They round every box to a fraction of a device pixel.
+  for (const off of [-1, 1, 2]) assert.equal(report(CHROME, { box: BOXES.map((v) => v + off) }).block, null, `off by ${off}`);
+  for (const box of [undefined, null, "", [], {}, BOXES.slice(1), [...BOXES, 0]]) assert.equal(report(CHROME, { box }).block, "sig:layout", JSON.stringify(box));
+  for (const [i, v] of [[0, 16], [5, NaN], [6, null], [7, "80"], [7, [80]]]) {
+    assert.match(report(CHROME, { box: BOXES.with(i, v) }).block, /^sig:layout:1-of-2$/, `${i} ${v}`);
+  }
 });
 
 test("an iPad asking for desktop sites isn't taken for a faked Chrome", () => {

@@ -70,7 +70,7 @@ export interface Options {
   /** At least 16 characters, the same on every instance. Random if left out. */
   secret?: string;
   protect?: (ctx: Context) => boolean | Promise<boolean>;
-  trustProxy?: boolean | number | "cloudflare";
+  trustProxy?: boolean | number | "cloudflare" | "bunny";
   store?: Store;
   log?: (event: LogEvent) => unknown;
   panel?: string | { password?: string; refresh?: number };
