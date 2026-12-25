@@ -191,6 +191,7 @@ All under [`prefix`](configuration.md#prefix). Your app never sees them.
 | `GET /c.js`, `/w.js`, `/widget.js` | scripts |
 | `POST /challenge` | a puzzle for the widget |
 | `POST /verify` | the answer to a puzzle |
+| `GET /challenge/<random>`, `/verify/<random>` | the same two, with the body in `x-abhi-body`, for a CDN that doesn't deliver POSTs |
 | `GET /blocked`, `/blocked/<file>` | the blocked page and its files |
 | `GET /h/<id>` | the trap link |
 | `GET /panel` | the [panel](configuration.md#panel), if turned on |
@@ -244,6 +245,7 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 |---|---|---|
 | `sig:webdriver`, `sig:webdriver-hidden`, `sig:automation:…`, `sig:headless` | blocks | driven by a program |
 | `sig:no-html-dda`, `sig:layout`, `sig:patched-natives` | blocks | not a real browser |
+| `sig:csp-ignored` | blocks | the browser ran code a Content Security Policy forbids: a rewriting web proxy, or CSP switched off |
 | `sig:missing`, `sig:malformed` | blocks | broken or made-up report |
 | `sig:realm-mismatch:…`, `sig:gpu-spoofed`, `sig:ua-differs-from-http`, `sig:engine:…` | 50 | the browser lies about itself |
 | `sig:worker-ua-differs` | 45 | |

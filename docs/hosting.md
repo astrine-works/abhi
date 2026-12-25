@@ -3,7 +3,7 @@
 How to put abhi on a real server, and keep it up when someone attacks it.
 
 - [Pick a setup](#pick-a-setup)
-- [Behind a proxy or CDN](#behind-a-proxy-or-cdn) (includes [Caddy auth gate](#caddy-as-an-auth-gate) and [Behind Cloudflare](#behind-cloudflare))
+- [Behind a proxy or CDN](#behind-a-proxy-or-cdn) (includes [Caddy auth gate](#caddy-as-an-auth-gate), [Behind Cloudflare](#behind-cloudflare) and [Behind Bunny](#behind-bunny-b-cdnnet))
 - [Straight on the internet](#straight-on-the-internet)
 - [Run it as a service](#run-it-as-a-service)
 - [Firewall rules](#firewall-rules)
@@ -20,6 +20,7 @@ How to put abhi on a real server, and keep it up when someone attacks it.
 |---|---|---|---|
 | **Cloudflare Workers** | Cloudflare handles them | done for you | copy [`examples/cloudflare`](../examples/cloudflare) |
 | **Cloudflare in front of your server** | Cloudflare handles them | done for you | `trustProxy: "cloudflare"` |
+| **Bunny (`b-cdn.net`) in front of your server** | Bunny handles them | done for you | `trustProxy: "bunny"` |
 | **Nginx or Caddy on your server** | up to your host | Caddy: automatic. Nginx: certbot. | `trustProxy: 1`, firewall rules |
 | **Node on its own** | up to your host | you manage certificates | `harden()`, firewall rules |
 | **Caddy auth gate** | up to your host + firewall | Caddy: automatic | `trustProxy: 1`, [auth gate setup](../examples/server/caddy-gate/) |
@@ -189,6 +190,28 @@ If Nginx is behind Cloudflare as well, use `trustProxy: 2`.
 **What abhi handles vs. what Cloudflare handles.** abhi stops bots and small-to-medium floods at your origin. A flood big enough to saturate your uplink, or one routed through Cloudflare's edge, needs Cloudflare's own DDoS protection: [Under Attack Mode](https://developers.cloudflare.com/fundamentals/reference/under-attack-mode/), rate limiting rules, or the WAF.
 
 If a flood comes through Cloudflare (L7 through CF's edges), your server is degraded but stays alive — abhi's shield engages attack mode, rate-limits challenges, and sheds load. We've tested this. To shed it earlier, turn on Cloudflare's rate limiting or Under Attack Mode so the flood is stopped at the edge before it reaches your origin.
+
+### Behind Bunny (b-cdn.net)
+
+A pull zone in front of your server, with abhi on the server (needs abhi 0.7.0 or newer):
+
+```js
+abhi({ secret, shield: true, trustProxy: "bunny" });
+```
+
+Set these in the pull zone:
+
+| setting | value | why |
+|---|---|---|
+| Origin URL | `https://…` | With `http://` in front of a server that insists on HTTPS, every POST is redirected to your origin's own address. That breaks your site's forms and APIs. |
+| Disable Cookies (strip response cookies) | off | Your logins need it, and so does `shield`'s waiting line. |
+| Cache expiration | respect the origin's `Cache-Control` | Otherwise Bunny can hand one visitor's page to the next, including pages only verified visitors may see. |
+
+If a POST doesn't get through, abhi's page sends a GET instead, and it sets its cookie itself in case `Set-Cookie` was stripped. That only covers the check: your site's own logins and forms still need the first two settings. Purge the pull zone after you upgrade abhi.
+
+Bunny caches files for everyone. Anything it has cached is served without asking your server, and so without abhi. Keep what needs protecting uncached.
+
+`trustProxy: "bunny"` believes `X-Real-IP`, so let only [Bunny's addresses](https://bunny.net/docs/cdn/ip-addresses.md) reach your server.
 
 ### Other proxies
 

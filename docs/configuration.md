@@ -89,6 +89,7 @@ Where abhi reads the visitor's address. Getting this wrong is the most common se
 | `true` or `1` | one proxy in front that sets `X-Forwarded-For` (Nginx, Caddy, a load balancer) |
 | `2`, `3`, … | that many proxies in a row |
 | `"cloudflare"` | Cloudflare is the only thing in front; reads `CF-Connecting-IP` |
+| `"bunny"` | [bunny.net](hosting.md#behind-bunny-b-cdnnet) is in front; reads `X-Real-IP` (0.7.0 or newer) |
 
 - The address is counted from the right of `X-Forwarded-For`, because only the entries your own proxies added are true.
 - If `X-Forwarded-For` is missing, `X-Real-IP` is used, then the connection's own address.
