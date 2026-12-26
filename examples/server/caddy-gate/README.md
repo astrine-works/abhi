@@ -88,11 +88,15 @@ Copy the `(abhi_gate)` and `(abhi_endpoints)` snippets from the [Caddyfile](Cadd
 
 ```caddy
 example.com {
-	import abhi_gate
-	import abhi_endpoints
-	reverse_proxy 127.0.0.1:3000
+	route {
+		import abhi_endpoints
+		import abhi_gate *
+		reverse_proxy 127.0.0.1:3000
+	}
 }
 ```
+
+Keep the `route` block. Caddy runs what's inside it in the order you wrote it, so the gate always comes before your app.
 
 Reload Caddy:
 
@@ -112,8 +116,8 @@ The gate's own endpoints â€” the panel, the verify endpoint, challenge assets â€
 
 If Cloudflare is in front of Caddy:
 
-1. Use `trustProxy: 2` in `gate.mjs` (one hop for Cloudflare, one for Caddy).
-2. Uncomment the `trusted_proxies` line in the Caddyfile so Caddy trusts Cloudflare's `X-Forwarded-For`.
+1. Uncomment `trusted_proxies` and `client_ip_headers` in the Caddyfile, so Caddy passes on the visitor's address and not Cloudflare's.
+2. Leave `trustProxy: 1` in `gate.mjs`. The Caddyfile sends the gate exactly one address, however many proxies are in front.
 3. Restrict ports 80 and 443 to Cloudflare's IP addresses so attackers can't bypass it. See [`abhi-cloudflare.nft`](../abhi-cloudflare.nft) for ready-made firewall rules.
 
 ## Flood resilience

@@ -2,7 +2,7 @@
 // resolve to one of the engine's crawler names, and that name back to the
 // address. Anyone can set the first half, only the engine controls the second.
 
-import { isPrivateIP, parseIP } from "./ip.js";
+import { isPrivateIP, networkKey, parseIP } from "./ip.js";
 
 // Names of the crawlers only. An engine's whole domain is too much: rented
 // Google Cloud servers are *.bc.googleusercontent.com, and google-proxy-*.google.com
@@ -20,22 +20,32 @@ const CRAWLER_HOSTS = {
 // Anyone can claim to be a crawler, from any number of addresses, and make us
 // look each one up. More than this at once have to come back later.
 const MAX_LOOKUPS = 50;
+// One network with slow reverse DNS must not keep real crawlers waiting.
+const MAX_PER_NETWORK = 4;
 const LOOKUP_MS = 4000;
 const DAY = 86_400_000, HOUR = 3_600_000;
 
 /** Returns `(ip, name) => true | false | null`. null: can't tell right now. */
 export function createCrawlerCheck(store) {
-  const pending = new Set();
+  const pending = new Map(); // address -> its network
+  const known = new Set(); // networks a crawler was confirmed in. Only the engines can add to it.
+  const crowded = (net) => {
+    let n = 0;
+    for (const other of pending.values()) if (other === net) n++;
+    return n >= MAX_PER_NETWORK || pending.size >= MAX_LOOKUPS;
+  };
   return async (ip, name) => {
     const hosts = Object.hasOwn(CRAWLER_HOSTS, name) && CRAWLER_HOSTS[name];
     if (!hosts || !parseIP(ip) || isPrivateIP(ip)) return false;
     const key = `rdns:${ip}:${name}`;
     const cached = await store.get(key);
     if (cached !== undefined) return cached === 1;
-    if (pending.has(ip) || pending.size >= MAX_LOOKUPS) return null;
-    pending.add(ip);
+    const net = networkKey(ip, "subnet");
+    if (pending.has(ip) || (!known.has(net) && crowded(net))) return null;
+    pending.set(ip, net);
     try {
       const ok = await withDeadline(lookup(parseIP(ip), hosts));
+      if (ok) known.add(net);
       if (ok !== null) await store.set(key, ok ? 1 : 0, ok ? DAY : HOUR);
       return ok;
     } finally {

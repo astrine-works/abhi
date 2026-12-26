@@ -59,11 +59,11 @@ Extra rules for an API route. Returns an object with `.node()` and `.fetch(reque
 app.post("/api/comment", guard.api({ limit: 10 }).node(), postComment);
 ```
 
-It refuses, in this order: banned clients (abhi's own [bans](configuration.md#strikes-and-banms) don't count against a valid pass), known bots (one you `"allow"` by user agent still needs a pass or token here), clients over the limit, writes from other sites (anything but GET, HEAD and OPTIONS), and clients without a pass or token.
+It refuses, in this order: banned clients (abhi's own [bans](configuration.md#strikes-and-banms) don't count against a valid pass), known bots (one you `"allow"` by user agent still needs a pass or token here), writes from other sites (anything but GET, HEAD and OPTIONS), clients over the limit, and clients without a pass or token.
 
 It works with or without `guard.node()` in front. If you use both, a visitor also needs a normal pass, even with `captcha: true`. Exempt the path with [`protect`](configuration.md#protect) if the token alone should do.
 
-### `guard.validate(token)`
+### `guard.validate(token, request, info)`
 
 Checks a token from the [form widget](#the-form-widget). Resolves to:
 
@@ -72,8 +72,11 @@ Checks a token from the [form widget](#the-form-widget). Resolves to:
 | `{ ok: true, score }` | valid, and now used up. `score` is how suspicious the visitor looked: 0 is clean. |
 | `{ ok: false }` | missing, fake or older than 5 minutes |
 | `{ ok: false, replay: true }` | already used |
+| `{ ok: false, binding: true }` | solved in another browser or on another network. The token stays unused. |
 
-`validate()` only sees the token, so it can't tell who sends it. Check it in the same request that does the work. `guard.api({ captcha: true })` sees the request too, and only takes a token from the network and browser that solved it ([`bind`](configuration.md#bind)).
+**Pass the request** the token came in: a `Request`, or Node's `req`. The token then only works from the network and browser that solved it ([`bind`](configuration.md#bind)). Without it, tokens solved anywhere, by anyone, are accepted. `info` is the same as for [`guard.fetch`](#guardfetchrequest-info): give it the same `ip`.
+
+`guard.api({ captcha: true })` always checks this.
 
 ### `guard.isVerified(request, info)`
 
@@ -115,7 +118,7 @@ Resolves to `true` if the request carries a valid pass and its client isn't bann
 </form>
 ```
 
-It adds a hidden `abhi-token` field to the form. On the server, pass its value to [`guard.validate()`](#guardvalidatetoken).
+It adds a hidden `abhi-token` field to the form. On the server, pass its value to [`guard.validate()`](#guardvalidatetoken-request-info).
 
 | attribute | default | |
 |---|---|---|
@@ -218,7 +221,7 @@ Not logged: requests with a valid pass, visitors in the waiting line, and limits
 
 ## Reasons and scores
 
-Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([`thresholds`](configuration.md#thresholds)).
+Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([`thresholds`](configuration.md#thresholds)). [`scores`](configuration.md#scores) changes what each is worth.
 
 ### From the request
 
@@ -247,12 +250,13 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | `sig:missing`, `sig:malformed` | blocks | broken or made-up report |
 | `sig:realm-mismatch:…`, `sig:gpu-spoofed`, `sig:ua-differs-from-http`, `sig:engine:…` | 50 | the browser lies about itself |
 | `sig:worker-ua-differs` | 45 | |
-| `sig:tampered:…`, `sig:worker-gpu-differs` | 40 | `tampered` counts 20 if only the language settings were patched |
+| `sig:tampered:…`, `sig:worker-gpu-differs` | 40 | |
 | `sig:worker-platform-differs`, `sig:platform:…`, `sig:permission-inconsistency`, `sig:no-pointer-device` | 35 | |
-| `sig:devtools-protocol` | 30 | a debugger is attached, or DevTools is open |
+| `sig:devtools-protocol` | 30 | a debugger is attached, or DevTools is open. Can be made to [block](configuration.md#scores). |
 | `sig:software-gl` | 30 | no real graphics card: a server or virtual machine |
 | `sig:uadata-on-non-chromium`, `sig:uadata-version-mismatch`, `sig:no-screen`, `sig:zero-outer-window`, `sig:no-languages` | 30 | |
 | `sig:worker-cores-differ`, `sig:worker-lang-differs`, `sig:no-window-chrome` | 25 | |
+| `sig:tampered-language:…` | 20 | only the language settings were patched |
 | `sig:uadata-mobile-mismatch`, `sig:no-uadata`, `sig:mobile-without-touch` | 20 | |
 | `sig:viewport-wider-than-screen`, `sig:default-800x600`, `sig:no-plugins` | 15 | |
 | `sig:no-cores`, `sig:no-webgl` | 10 | |

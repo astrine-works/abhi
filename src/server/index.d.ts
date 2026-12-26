@@ -86,6 +86,8 @@ export interface Options {
   prefix?: string;
   pow?: { N?: number; r?: number; count?: number; bits?: number[] };
   thresholds?: { stepUp?: number; block?: number };
+  /** By reason, without its details: `{ "sig:devtools-protocol": "block", "sig:layout": 0 }`. */
+  scores?: Record<string, number | "block">;
   challengeTTL?: number;
   rateLimit?: { windowMs?: number; challenges?: number; verifies?: number };
   passLimit?: number | false;
@@ -113,7 +115,9 @@ export interface Guard {
   fetch: FetchHandler;
   node(): NodeMiddleware;
   api(options?: { limit?: number; windowMs?: number; captcha?: boolean; name?: string }): ApiGuard;
-  validate(token: string | null | undefined): Promise<{ ok: true; score: number } | { ok: false; replay?: true }>;
+  /** Pass the request too: the token then only works for whoever solved it. */
+  validate(token: string | null | undefined, request?: Request | IncomingMessage, info?: { ip?: string; remoteAddress?: string }):
+    Promise<{ ok: true; score: number } | { ok: false; replay?: true; binding?: true }>;
   isVerified(request: Request | IncomingMessage, info?: { ip?: string; remoteAddress?: string }): Promise<boolean>;
   preload(): Promise<void>;
   flooding(ip: string): boolean;

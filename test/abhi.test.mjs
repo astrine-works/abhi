@@ -451,7 +451,7 @@ test("api(): verified visitors only, no cross-origin writes, rate limited", asyn
   assert.equal((await call({})).status, 401);
   assert.equal((await call({ cookie, origin: "https://evil.example", "sec-fetch-site": "cross-site" })).status, 403);
   assert.equal((await call({ cookie, "user-agent": "python-requests/2.31" })).status, 403, "bots never reach the limit");
-  assert.equal(await call(), null);
+  for (let i = 0; i < 2; i++) assert.equal(await call(), null, "neither do writes from other sites");
   const limited = await call();
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get("retry-after"), "60");
@@ -682,7 +682,7 @@ test("verify: when too many answers are being checked, the challenge isn't spent
 test("isVerified takes Node's req, as in a WebSocket upgrade", async () => {
   const g = mk();
   const cookie = await passCookie(g);
-  const req = (headers) => ({ method: "GET", url: "/ws", headers: { host: "localhost", "user-agent": CHROME, ...headers }, socket: { remoteAddress: IP } });
+  const req = (headers) => ({ method: "GET", url: "/ws", headers: { host: "localhost", "user-agent": CHROME, "accept-language": "en-US,en;q=0.9", connection: "Upgrade", upgrade: "websocket", ...headers }, socket: { remoteAddress: IP } });
   assert.equal(await g.isVerified(req({ cookie })), true);
   assert.equal(await g.isVerified(req({})), false);
 });
@@ -1137,15 +1137,15 @@ test("a flood of fake crawlers can't pile up DNS lookups", async (t) => {
   const slow = new Promise((r) => { release = r; }).then(() => "ENOTFOUND");
   const asked = fakeDNS(t, new Proxy({}, { get: () => slow }));
   const g = mk();
-  const flood = Array.from({ length: 200 }, (_, i) => crawl(g, `198.51.100.${i}`));
-  flood.push(crawl(g, "198.51.100.0")); // the same address again, mid-lookup
+  const flood = Array.from({ length: 200 }, (_, i) => crawl(g, `45.10.${i}.1`));
+  flood.push(crawl(g, "45.10.0.1")); // the same address again, mid-lookup
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(asked.length, 50);
   release();
   const statuses = (await Promise.all(flood)).map((r) => r.status);
   assert.equal(statuses.filter((s) => s === 403).length, 50);
   assert.equal(statuses.filter((s) => s === 503).length, 151);
-  assert.equal((await crawl(g, "198.51.100.150")).status, 403, "slots are free again");
+  assert.equal((await crawl(g, "45.10.150.1")).status, 403, "slots are free again");
 });
 
 test("api() created per request still shares one limit", async () => {

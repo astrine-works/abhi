@@ -38,7 +38,7 @@ import { createClientLimit, siteOf } from "./flood.js";
 import { createStats } from "./stats.js";
 import { createPanel } from "./panel.js";
 import { Reply, toResponse } from "./reply.js";
-import { requestRisk, signalRisk } from "./risk.js";
+import { parseUA, requestRisk, SCORES, signalRisk } from "./risk.js";
 import { memoryStore, withDeadline } from "./store.js";
 import { leadingZeroBits, powInput } from "../shared/pow.js";
 import { decodeSignals } from "./signals.js";
@@ -54,6 +54,7 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const MAX_PROVING = 64; // answers being checked at once; one takes ~16 scrypts
 const MAX_BODY = 64 * 1024;
 const BODY_MS = 10_000; // to send an answer
+const MAX_COOKIES = 8; // of one name to look at
 const STORE_MS = 2000; // for a shared store to answer
 const REFUSED_WEIGHT = 6; // towards clientLimit. Browsers rarely get refused, floods always do.
 // ".." next to an encoded slash: a parser leaves it alone, but a proxy or file server may decode and resolve it.
@@ -101,6 +102,7 @@ export function abhi(input = {}) {
     thresholds: { ...DEFAULTS.thresholds, ...preset.thresholds, ...defined(options.thresholds) },
     networks: { ...DEFAULTS.networks, ...defined(options.networks) },
     rateLimit: { ...DEFAULTS.rateLimit, ...preset.rateLimit, ...defined(options.rateLimit) },
+    scores: { ...SCORES, ...defined(options.scores) },
   };
   if (cfg.shield) {
     cfg.shield = {
@@ -124,7 +126,7 @@ export function abhi(input = {}) {
   const prefix = cfg.prefix.replace(/\/+$/, "");
   const ranges = buildRanges(cfg.ranges);
   const log = typeof cfg.log === "function" ? cfg.log : null;
-  const rcfg = { bots: cfg.bots, networks: cfg.networks, ranges };
+  const rcfg = { bots: cfg.bots, networks: cfg.networks, scores: cfg.scores, ranges };
   const blocked = createBlocked(cfg.blocked, prefix, cfg.brand);
   const shield = createShield(cfg.shield, store);
   const isCrawler = createCrawlerCheck(store);
@@ -201,7 +203,8 @@ export function abhi(input = {}) {
   // Did this visitor wait in line? Ask once per request: it uses up the ticket.
   async function hasWaited(ctx, key) {
     const now = Date.now();
-    const ticket = await open(key, "que", readCookie(ctx.headers.get("cookie"), waitCookie));
+    const [cookie] = readCookies(ctx.headers.get("cookie"), waitCookie);
+    const ticket = await open(key, "que", cookie);
     return !!ticket && ticket.c === ctx.client && ticket.from <= now && now < ticket.to && !tickets.hit(ctx.ip);
   }
 
@@ -257,9 +260,9 @@ export function abhi(input = {}) {
     // Already verified?
     const pass = risk.verdict === "challenge" ? await passId(key, ctx) : null;
     const newcomer = risk.verdict === "challenge" && !pass && ctx.navigation;
-    // The checking page refuses to be framed, so another site framing it can
-    // only be burning this visitor's rate limit.
-    if (newcomer && /^i?frame$/.test(ctx.headers.get("sec-fetch-dest")) && ctx.headers.get("sec-fetch-site") === "cross-site") {
+    // The checking page refuses to be framed and nobody sees a prefetched one, so
+    // another site asking for either can only burn this visitor's rate limit.
+    if (newcomer && (ctx.prefetch || /^i?frame$/.test(ctx.headers.get("sec-fetch-dest"))) && ctx.headers.get("sec-fetch-site") === "cross-site") {
       return new Reply(null, { status: 403 });
     }
     // Takes checking pages and never answers them: nothing more to send it.
@@ -377,7 +380,8 @@ export function abhi(input = {}) {
   async function showPanel(ctx, key) {
     if (await banned(ctx, await passId(key, ctx))) return json(403, { error: "abhi_blocked" });
     const refused = await panel.deny(ctx, async () => {
-      const over = await overLimit(ctx, "pa", 120, 60_000);
+      // Without an address, all guesses count together: there must be some limit.
+      const over = ctx.client ? await overLimit(ctx, "pa", 120, 60_000) : (await store.incr("pa:", 60_000)) > 120;
       if (over) emit("block", ctx, { reasons: ["rate-limit:panel"] });
       return over;
     });
@@ -447,7 +451,7 @@ export function abhi(input = {}) {
     const { boxes } = createProbe(await probeSeed(key, ch.id));
     let srisk;
     try {
-      srisk = signalRisk(sig, ctx, boxes);
+      srisk = signalRisk(sig, ctx, boxes, cfg.scores);
     } catch {
       // The report is attacker-authored: wrong-typed fields must not be a 500.
       return fail(ctx, 403, "blocked", ["sig:malformed"], true, undefined, "env");
@@ -471,7 +475,11 @@ export function abhi(input = {}) {
     const rate = (ch.c * 2 ** ch.b) / (elapsed / 1000);
     const reasons = [...srisk.reasons];
     let score = ch.sr + srisk.score;
-    if (rate > (48_000 * 1024) / (ch.n * ch.r)) { score += 25; reasons.push("pow:too-fast"); }
+    const tooFast = cfg.scores["pow:too-fast"];
+    if (tooFast && rate > (48_000 * 1024) / (ch.n * ch.r)) {
+      reasons.push("pow:too-fast");
+      score += tooFast === "block" ? Infinity : tooFast;
+    }
     const strikes = ctx.client ? (await store.get(`st:${ctx.client}`)) || 0 : 0;
     score += strikes * 10;
 
@@ -545,20 +553,36 @@ export function abhi(input = {}) {
 
   // ---------------------------------------------------------------- tokens
   async function issueToken(key, ctx, tier, ttl) {
-    return seal(key, "tok", { v: 1, exp: Date.now() + ttl * 1000, nk: await bindHash(ctx), uh: await uaHash(ctx), tier });
+    return seal(key, "tok", { v: 1, exp: Date.now() + ttl * 1000, nk: await bindHash(ctx), uh: await uaHash(ctx), h: habits(ctx), tier });
   }
 
   // The signature of a valid pass cookie (a stable id for that pass), else null.
+  // A sibling subdomain can put a cookie of the same name in front of ours.
   async function passId(key, ctx) {
-    const tok = readCookie(ctx.headers.get("cookie"), cfg.cookie);
-    ctx.passed = !!tok && (await checkToken(key, tok, ctx));
-    return ctx.passed ? tok.slice(tok.indexOf(".") + 1) : null;
+    ctx.passed = false;
+    for (const tok of readCookies(ctx.headers.get("cookie"), cfg.cookie)) {
+      if (!(await checkToken(key, tok, ctx))) continue;
+      ctx.passed = true;
+      return tok.slice(tok.indexOf(".") + 1);
+    }
+    return null;
   }
 
   async function checkToken(key, str, ctx) {
     const t = await open(key, "tok", str);
-    if (!t || t.v !== 1 || !(t.exp > Date.now())) return false;
+    if (!t || t.v !== 1 || !(t.exp > Date.now()) || (t.h & ~habits(ctx))) return false;
     return bindingMatches(t.nk, t.uh, ctx);
+  }
+
+  // Headers that a browser sends with every request or with none. A pass whose
+  // owner sent them is no good without: another program has copied the cookie.
+  // Only these two are that regular. Chrome leaves client hints out for workers
+  // and downloads, and fetch metadata out for WebSockets. Desktop Chromium and
+  // Firefox only: on phones and in Safari, the system may load media by itself.
+  function habits(ctx) {
+    const h = ctx.headers, { engine, os, mobile } = parseUA(h.get("user-agent") || "");
+    if ((engine !== "blink" && engine !== "gecko") || mobile || os === "android") return 0;
+    return (h.get("accept-language") ? 1 : 0) | (h.get("sec-fetch-mode") || /^websocket$/i.test(h.get("upgrade")) ? 2 : 0);
   }
 
   async function bindingMatches(nk, uh, ctx) {
@@ -608,10 +632,11 @@ export function abhi(input = {}) {
     // An allow by User-Agent alone lets a bot read pages, not post to your API.
     if (risk.verdict === "allow" && !risk.claimed) return null;
     if (risk.verdict === "block") return refuse(403, "blocked");
+    // Before counting, or another site could use up its visitors' allowance here.
+    if (!SAFE_METHODS.has(ctx.method) && !sameOrigin(ctx)) return refuse(403, "cross_origin");
     if (await overLimit(ctx, bucket, limit, windowMs)) {
       return refuse(429, "rate_limited", { "retry-after": String(Math.ceil(windowMs / 1000)) });
     }
-    if (!SAFE_METHODS.has(ctx.method) && !sameOrigin(ctx)) return refuse(403, "cross_origin");
     if (captcha) {
       // The request is right here, so the token must be used by whoever solved it.
       const token = ctx.headers.get("x-abhi-token");
@@ -692,7 +717,7 @@ export function abhi(input = {}) {
     }
     const client = base.ip && clientKey(base.ip);
     const site = client ? siteOf(base.ip, client) : null;
-    return { ...base, client, site, https, secure, navigation };
+    return { ...base, client, site, https, secure, navigation, prefetch };
   }
 
   function middleware(check) {
@@ -724,6 +749,9 @@ export function abhi(input = {}) {
       if (next) return next();
     };
   }
+
+  /** Takes a Request, or Node's `req`. */
+  const contextOf = (request, info) => (typeof request.headers.get === "function" ? fromRequest(request, info) : fromNode(request));
 
   const guard = {
     config: cfg,
@@ -766,18 +794,22 @@ export function abhi(input = {}) {
         node: () => middleware((ctx) => checkAPI(ctx, rule)),
       };
     },
-    /** Validate a one-time widget token (from <abhi-widget>) on form submission. */
-    async validate(token) {
+    /**
+     * Validate a one-time widget token (from <abhi-widget>) on form submission.
+     * With the request it came in, it also has to come from whoever solved it.
+     */
+    async validate(token, request, info) {
       const key = await keyP;
       const t = await open(key, "wtk", token);
       if (!t || !(t.exp > Date.now())) return { ok: false };
+      if (request && !(await bindingMatches(t.nk, t.uh, contextOf(request, info)))) return { ok: false, binding: true };
       if (!(await store.add(`wt:${t.id}`, 6 * 60_000))) return { ok: false, replay: true };
       return { ok: true, score: t.s };
     },
     /** Does this request carry a valid pass? Takes a Request, or Node's `req` (as in a WebSocket "upgrade"). */
     async isVerified(request, info) {
       const key = await keyP;
-      const ctx = typeof request.headers.get === "function" ? fromRequest(request, info) : fromNode(request);
+      const ctx = contextOf(request, info);
       const pass = await passId(key, ctx);
       return !!pass && !(await banned(ctx, pass));
     },
@@ -859,6 +891,8 @@ function validate(cfg) {
   known("ranges", cfg.ranges || {}, Object.keys(DEFAULTS.networks));
   known("thresholds", cfg.thresholds, Object.keys(DEFAULTS.thresholds));
   known("rateLimit", cfg.rateLimit, Object.keys(DEFAULTS.rateLimit));
+  known("scores", cfg.scores, Object.keys(SCORES));
+  for (const [k, v] of Object.entries(cfg.scores)) if (v !== "block" && !Number.isFinite(v)) throw new Error(`abhi: scores["${k}"] must be a number or "block"`);
   for (const [k, v] of Object.entries(cfg.bots)) if (!BOT_ACTIONS.includes(v)) throw new Error(`abhi: bots.${k} must be one of ${BOT_ACTIONS.join(", ")}`);
   for (const [k, v] of Object.entries(cfg.networks)) if (!NETWORK_ACTIONS.includes(v)) throw new Error(`abhi: networks.${k} must be one of ${NETWORK_ACTIONS.join(", ")}`);
   // NaN compares false to everything: a threshold of NaN never blocks.
@@ -897,7 +931,9 @@ function forwardedIP(headers, trust) {
   const xff = (headers.get("x-forwarded-for") || "").split(",").map((s) => s.trim()).filter(Boolean);
   // Count from the right: only what our own proxies appended is real, anything
   // further left is whatever the client chose to send. `true` means one proxy.
-  const ip = xff.length ? xff[xff.length - (trust === true ? 1 : trust)] : headers.get("x-real-ip");
+  // Fewer entries than proxies: all of them are real, and the first is the
+  // closest to the visitor.
+  const ip = xff.length ? xff[Math.max(0, xff.length - Number(trust))] : headers.get("x-real-ip");
   return ip && ip.replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, "$1");
 }
 
@@ -906,14 +942,15 @@ function strip(ip) {
   return ip.startsWith("::ffff:") && ip.includes(".") ? ip.slice(7) : ip;
 }
 
-function readCookie(header, name) {
-  if (!header) return null;
+function readCookies(header, name) {
+  const found = [];
+  if (!header) return found;
   for (const part of header.split(";")) {
     const i = part.indexOf("=");
-    if (i === -1) continue;
-    if (part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+    if (i === -1 || part.slice(0, i).trim() !== name) continue;
+    if (found.push(part.slice(i + 1).trim()) === MAX_COOKIES) break;
   }
-  return null;
+  return found;
 }
 
 function json(status, obj, headers = {}) {

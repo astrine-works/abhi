@@ -32,7 +32,7 @@ harden(createServer((req, res) => {
       req.on("data", (c) => { if ((body += c).length > 65536) req.destroy(); }); // never buffer without a limit
       req.on("end", async () => {
         const token = new URLSearchParams(body).get("abhi-token");
-        const result = await guard.validate(token);
+        const result = await guard.validate(token, req);
         res.writeHead(result.ok ? 200 : 403, { "content-type": "text/plain" });
         res.end(result.ok ? "form accepted" : "captcha failed");
       });

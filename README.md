@@ -79,7 +79,7 @@ On Cloudflare Workers, use [`examples/cloudflare`](examples/cloudflare), which s
 ```
 
 ```js
-const { ok } = await guard.validate(req.body["abhi-token"]); // tokens are single use
+const { ok } = await guard.validate(req.body["abhi-token"], req); // tokens are single use
 ```
 
 **API routes** already refuse visitors without a pass. This adds a limit per visitor:

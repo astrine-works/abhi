@@ -11,7 +11,7 @@ const guard = abhi({
 });
 ```
 
-Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, `shield`) are merged with their defaults, so you only write what you change. [`protection`](#protection) picks the defaults for several of them; anything you set yourself wins. Numbers and lists abhi can't work with throw when the guard is created. Unknown option names are ignored, so check your spelling.
+Options that are objects (`pow`, `thresholds`, `scores`, `networks`, `rateLimit`, `bots`, `shield`) are merged with their defaults, so you only write what you change. [`protection`](#protection) picks the defaults for several of them; anything you set yourself wins. Numbers and lists abhi can't work with throw when the guard is created. Unknown option names are ignored, so check your spelling.
 
 | option | default | in short |
 |---|---|---|
@@ -32,6 +32,7 @@ Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, 
 | [`prefix`](#prefix) | `"/.abhi"` | where abhi's own URLs live |
 | [`pow`](#pow) | `{ N: 1024, r: 1, count: 16, bits: [8, 10, 11] }` | how hard the puzzle is |
 | [`thresholds`](#thresholds) | `{ stepUp: 30, block: 70 }` | how suspicious is too suspicious |
+| [`scores`](#scores) | see the [reference](reference.md#reasons-and-scores) | what each finding is worth |
 | [`challengeTTL`](#challengettl) | `300` | time to solve a puzzle, in seconds |
 | [`rateLimit`](#ratelimit) | `{ windowMs: 60000, challenges: 40, verifies: 30 }` | checks per client |
 | [`passLimit`](#passlimit) | `1200` | requests a minute per pass |
@@ -224,7 +225,7 @@ It's short for `bots: { search: "verify" }` or `"block"`. If you set `bots.searc
 - DuckDuckGo's own crawler can't be verified this way and stays blocked. Most of its results come from Bing.
 - Tools that fetch a page because a user asked, like Google Translate, don't count as crawlers and stay blocked.
 - Needs the visitor's real address, so [`trustProxy`](#trustproxy) has to be right. On Workers it needs the `nodejs_compat` flag.
-- Answers are cached: a day for yes, an hour for no. If DNS doesn't answer, or 50 lookups are already running, the crawler gets a `503` and tries again later.
+- Answers are cached: a day for yes, an hour for no. If DNS doesn't answer, or too many lookups are already running (50, or 4 for one network where no crawler was confirmed yet), the crawler gets a `503` and tries again later.
 
 ### `ranges` and `networks`
 
@@ -281,11 +282,13 @@ What a pass is tied to, so a copied cookie doesn't work elsewhere. It's always t
 | `"exact"` | the same address. Phones that switch networks are re-checked. |
 | `"none"` | anywhere. A copied cookie works for anyone who copies the user agent. |
 
+A pass from a desktop Chrome or Firefox also needs the `Accept-Language` and `Sec-Fetch-Mode` headers, if the browser that got it sent them. That stops a cookie pasted into an HTTP library, but not a script that copies all of the browser's headers from the same network.
+
 ### `cookie`
 
 Name of the pass cookie. A second one, `<name>_wait`, holds a visitor's place in line during a flood. Change it if two guarded apps share a host name.
 
-Both are `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` over HTTPS. If a CDN strips `Set-Cookie`, the checking page sets the pass itself, and that one can't be `HttpOnly`. They have no `Domain`, so `www.example.com` and `api.example.com` each need their own pass.
+Both are `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` over HTTPS. If a CDN strips `Set-Cookie`, the checking page sets the pass itself, and that one can't be `HttpOnly`. If other people run sites on subdomains of yours, name it `"__Host-abhi_pass"` (HTTPS only), so that they can't set it. They have no `Domain`, so `www.example.com` and `api.example.com` each need their own pass.
 
 ### `prefix`
 
@@ -328,6 +331,25 @@ Try it on an old phone before you ship a harder puzzle.
 | `block` | `70` | blocked |
 
 Lower `block` to be stricter. Before you do, watch the scores of real visitors in your [log](#log): it's how you find out who you'd be locking out. Some findings, like `navigator.webdriver`, block at any score.
+
+### `scores`
+
+Changes what a finding is worth: a number of points, `"block"`, or `0` to ignore it. The names are the [reasons](reference.md#reasons-and-scores) from your log, without what comes after the second colon.
+
+```js
+abhi({
+  secret,
+  scores: {
+    "sig:devtools-protocol": "block", // stricter: no attached debuggers
+    "sig:layout": 0,                  // looser: if it ever stops real visitors
+  },
+});
+```
+
+- **`"sig:devtools-protocol": "block"`** stops Puppeteer and Playwright driving a normal, visible Chrome, which otherwise get in after one harder puzzle. It also stops people who have DevTools open, you included, and four tries are a [ban](#strikes-and-banms). Modified kits such as Patchright don't show up here at all.
+- **`"sig:layout": 0`** lets in every script that makes up its report. Only use it while you find out what's wrong.
+- `hdr:` findings are checked on every request, also from people with a pass. Give them points and not `"block"`: Chrome leaves some of those headers out for downloads and workers.
+- `ua:` categories and `net:` lists are set with [`bots`](#bots) and [`networks`](#ranges-and-networks).
 
 ### `challengeTTL`
 

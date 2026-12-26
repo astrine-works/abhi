@@ -8,7 +8,8 @@ import { abhi } from "@astrine-works/abhi";
 const guard = abhi({
   secret: process.env.ABHI_SECRET,
 
-  // Behind Caddy (one proxy hop). Behind Cloudflare + Caddy, use 2.
+  // The Caddyfile sends exactly one address: the visitor's. Leave this at 1
+  // behind Cloudflare too, and set trusted_proxies in the Caddyfile instead.
   trustProxy: 1,
 
   // Turn on the shield — queues new visitors during attacks.

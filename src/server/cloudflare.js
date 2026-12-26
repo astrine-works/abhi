@@ -65,7 +65,9 @@ export class AbhiStore extends DurableObject {
   async arm() {
     if (this.armed) return;
     this.armed = true;
-    await this.ctx.storage.setAlarm(Date.now() + SWEEP_MS);
+    // An object that was evicted and is back may still have one. Setting it
+    // again each time would keep putting the sweep off.
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + SWEEP_MS);
   }
 
   async alarm() {

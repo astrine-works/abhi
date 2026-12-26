@@ -1,6 +1,8 @@
 // Ways past the check that worked once, or that someone would try next.
 import assert from "node:assert/strict";
 import { createHash, createHmac, scryptSync } from "node:crypto";
+import dns from "node:dns/promises";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import { abhi } from "../src/server/index.js";
 import { createProbe, wrongBoxes } from "../src/server/probe.js";
@@ -130,4 +132,104 @@ test("the server expects what a browser measures", () => {
   MEASURED.forEach((boxes, i) => {
     assert.equal(wrongBoxes(createProbe(createHash("sha256").update(`fixture ${i}`).digest()).boxes, boxes), 0, `fixture ${i}`);
   });
+});
+
+const IP = "203.0.113.9", ELSEWHERE = "198.51.100.77";
+const passed = async (g) => {
+  const c = await page(g);
+  return (await send(g, "/.abhi/verify", API, forge(c, { box: right(c) }))).headers.get("set-cookie").split(";")[0];
+};
+const formToken = async (g) => {
+  const c = (await (await send(g, "/.abhi/challenge", API, {})).json()).challenge;
+  return (await (await send(g, "/.abhi/verify", API, forge(c, { box: right(c) }))).json()).token;
+};
+
+test("a form token only works for whoever solved it, given the request", async () => {
+  const g = mk(), token = await formToken(g);
+  const form = (headers) => new Request(`${ORIGIN}/signup`, { method: "POST", headers: { ...API, ...headers }, body: "x" });
+  assert.deepEqual(await g.validate(token, form(), { ip: ELSEWHERE }), { ok: false, binding: true });
+  assert.deepEqual(await g.validate(token, form({ "user-agent": "curl/8" }), { ip: IP }), { ok: false, binding: true });
+  assert.equal((await g.validate(token, form(), { ip: IP })).ok, true, "and wasn't used up by the others");
+  const req = { method: "POST", url: "/signup", headers: { host: "site.test", "user-agent": UA }, socket: { remoteAddress: IP } };
+  assert.equal((await g.validate(await formToken(g), req)).ok, true, "Node's req");
+  assert.equal((await g.validate(await formToken(g))).ok, true, "without a request, as before");
+});
+
+test("a pass copied into an HTTP library is refused", async () => {
+  const g = mk(), cookie = await passed(g);
+  const without = (name) => Object.fromEntries(Object.entries(BROWSER).filter(([k]) => !k.startsWith(name)));
+  assert.equal(await send(g, "/", { ...BROWSER, cookie }), null);
+  assert.notEqual(await send(g, "/", { "user-agent": UA, accept: "*/*", "accept-encoding": "gzip, deflate", cookie }), null, "python-requests");
+  assert.notEqual(await send(g, "/", { ...without("sec-fetch"), cookie }), null);
+  assert.notEqual(await send(g, "/", { ...without("accept-language"), cookie }), null);
+  // What Chrome 150 sends for a download and for a WebSocket.
+  assert.equal(await send(g, "/f.zip", { ...without("sec-ch"), accept: "", cookie }), null);
+  assert.equal(await send(g, "/ws", { ...without("sec-"), upgrade: "websocket", cookie }), null);
+});
+
+test("a pass from a browser that never sent those headers still works", async () => {
+  const g = mk(), old = Object.fromEntries(Object.entries(BROWSER).filter(([k]) => !k.startsWith("sec-fetch")));
+  const c = JSON.parse(/id="abhi-d">(.*?)<\/script>/.exec(await (await send(g, "/", old)).text())[1]);
+  const res = await send(g, "/.abhi/verify", { ...old, origin: ORIGIN }, forge(c, { box: right(c) }));
+  const { retry } = await res.json(); // no fetch metadata from a new Chrome is suspicious, so one harder puzzle
+  const cookie = (retry ? await send(g, "/.abhi/verify", { ...old, origin: ORIGIN }, forge(retry, { box: right(retry) })) : res).headers.get("set-cookie").split(";")[0];
+  assert.equal(await send(g, "/", { ...old, cookie }), null);
+});
+
+test("a sibling subdomain's cookie of the same name doesn't lock a visitor out", async () => {
+  const g = mk(), cookie = await passed(g);
+  assert.equal(await send(g, "/", { ...BROWSER, cookie: `abhi_pass=junk; abhi_pass=a.b; ${cookie}` }), null);
+});
+
+test("another site can't use up its visitors' allowances", async () => {
+  const g = mk({ rateLimit: { challenges: 3 } }), away = { ...API, "sec-fetch-site": "cross-site" };
+  for (let i = 0; i < 9; i++) assert.equal((await send(g, `/?${i}`, { ...away, "sec-purpose": "prefetch" })).status, 403);
+  assert.equal((await send(g, "/", BROWSER)).headers.get("x-abhi"), "challenge", "prefetches");
+  const h = mk(), cookie = await passed(h), api = h.api({ limit: 3 });
+  const buy = (headers) => api.fetch(new Request(`${ORIGIN}/buy`, { method: "POST", headers: { ...headers, cookie }, body: "x" }), { ip: IP });
+  for (let i = 0; i < 9; i++) assert.equal((await buy(away)).status, 403);
+  assert.equal(await buy(API), null, "api()");
+});
+
+test("the panel limits guesses without an address, too", async () => {
+  const g = mk({ panel: "correct horse battery" });
+  const guess = (i) => g.fetch(new Request(`${ORIGIN}/.abhi/panel`, { headers: { ...BROWSER, authorization: `Basic ${btoa(`x:guess ${i}`)}` } }));
+  for (let i = 0; i < 120; i++) assert.equal((await guess(i)).status, 401);
+  assert.equal((await guess(121)).status, 429);
+});
+
+test("one network with slow reverse DNS doesn't keep real crawlers out", async (t) => {
+  const { resolvePtr, resolve4 } = dns;
+  t.after(() => { Object.assign(dns, { resolvePtr, resolve4 }); syncBuiltinESMExports(); });
+  let release;
+  const stuck = new Promise((r) => { release = () => r([]); });
+  dns.resolvePtr = (name) => (name === "1.66.249.66.in-addr.arpa" ? Promise.resolve(["crawl-66-249-66-1.googlebot.com"]) : stuck);
+  dns.resolve4 = async () => ["66.249.66.1"];
+  syncBuiltinESMExports();
+  const g = mk(), bot = { ...BROWSER, "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" };
+  const flood = Array.from({ length: 60 }, (_, i) => send(g, "/", bot, null, `2001:db8:1:${i.toString(16)}::1`));
+  assert.equal(await send(g, "/", bot, null, "66.249.66.1"), null);
+  release();
+  await Promise.all(flood);
+});
+
+test("trustProxy set too high doesn't make every visitor the proxy", async () => {
+  for (const [header, hops, ip] of [["198.51.100.9", 2, "198.51.100.9"], ["198.51.100.9, 10.0.0.2", 3, "198.51.100.9"], ["6.6.6.6, 198.51.100.9, 10.0.0.2", 2, "198.51.100.9"]]) {
+    const seen = [], g = mk({ trustProxy: hops, log: (e) => seen.push(e.ip) });
+    await g.fetch(new Request(ORIGIN, { headers: { ...BROWSER, "x-forwarded-for": header } }), { remoteAddress: "127.0.0.1" });
+    assert.deepEqual(seen, [ip], `${header} with ${hops}`);
+  }
+});
+
+test("scores: findings can be made to block, or be ignored", async () => {
+  const attempt = async (scores, extra) => {
+    const g = mk({ scores }), c = await page(g);
+    return (await send(g, "/.abhi/verify", API, forge(c, { box: right(c), ev: 0, ...extra }))).json();
+  };
+  assert.ok((await attempt({}, { cdp: true })).retry, "a debugger: one harder puzzle");
+  assert.equal((await attempt({ "sig:devtools-protocol": "block" }, { cdp: true })).r, "blocked");
+  assert.equal((await attempt({ "sig:layout": 0 }, { box: null })).ok, true);
+  assert.equal((await attempt({ "sig:tampered-language": 70 }, { tamp: ["language"] })).r, "blocked");
+  assert.throws(() => mk({ scores: { "sig:devtool-protocol": "block" } }), /unknown scores/);
+  assert.throws(() => mk({ scores: { "sig:layout": NaN } }), /must be a number/);
 });

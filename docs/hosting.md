@@ -163,12 +163,16 @@ example.com {
 
 The gate sees `X-Gate-Uri` and knows it's a check. If the visitor has a valid pass, it returns 204 and Caddy continues to your app. If not, the gate's response (the checking screen, a block, or a rate-limit page) goes straight to the visitor.
 
-To check only some requests (pages but not API calls, say), pass a [named matcher](https://caddyserver.com/docs/caddyfile/matchers) instead of `*`:
+To leave something out (webhooks, say), pass a [named matcher](https://caddyserver.com/docs/caddyfile/matchers) instead of `*`:
 
 ```caddy
-@page path /
-import abhi_gate @page
+@checked not path /webhooks/*
+import abhi_gate @checked
 ```
+
+Name what to leave out, not what to check: whatever the matcher misses goes to your app unchecked. `path /` matches the home page and nothing else.
+
+Behind Cloudflare, uncomment `trusted_proxies` and `client_ip_headers` in the example's Caddyfile, and leave `trustProxy` at `1`.
 
 > **⚠️ Never use `unhealthy_request_count` on the gate upstream.** Caddy's `unhealthy_request_count` is a global circuit breaker: once more requests are in-flight to the gate than the limit, Caddy marks the gate unhealthy for **every site on the server**, not just the one being flooded. In a real test, this took a server from handling 15,000 requests a second to 503 for everyone in five seconds. The gate handles load fine without it.
 
@@ -212,6 +216,18 @@ If a POST doesn't get through, abhi's page sends a GET instead, and it sets its 
 Bunny caches files for everyone. Anything it has cached is served without asking your server, and so without abhi. Keep what needs protecting uncached.
 
 `trustProxy: "bunny"` believes `X-Real-IP`, so let only [Bunny's addresses](https://bunny.net/docs/cdn/ip-addresses.md) reach your server.
+
+### Caches
+
+A cache in front of abhi answers by itself. What it has stored goes to everyone, bots included, and abhi never hears of it. That's fine for logos and stylesheets. For everything you want guarded, have your app send `Cache-Control: private` or `no-store`, and don't add rules to your CDN that cache pages ("cache everything").
+
+Then check from outside, without a pass. This has to print `403`, also after you've opened the page in a browser:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -A 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0' https://example.com/
+```
+
+On Cloudflare Workers abhi runs before the cache, so this doesn't apply there.
 
 ### Other proxies
 
@@ -426,6 +442,7 @@ FIREWALL=1 npm run flood          # with the firewall rules
 - [ ] `shield: true`
 - [ ] `trustProxy` matches your setup, and `event.ip` in the log is your real address
 - [ ] your app can't be reached except through the proxy or CDN, if there is one
+- [ ] the proxy or CDN doesn't cache what you want guarded ([test](#caches))
 - [ ] `harden()`, if there isn't one
 - [ ] firewall rules loaded, and still there after a restart (not behind a CDN)
 - [ ] same `secret` and a shared store, if there's more than one process

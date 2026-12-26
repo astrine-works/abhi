@@ -294,13 +294,13 @@ On your server, check it before doing anything with the form:
 
 ```js
 app.post("/signup", express.urlencoded({ extended: false }), async (req, res) => {
-  const { ok } = await guard.validate(req.body["abhi-token"]);
+  const { ok } = await guard.validate(req.body["abhi-token"], req);
   if (!ok) return res.status(403).send("please tick the box");
   res.send("welcome");
 });
 ```
 
-Each tick works once and expires after 5 minutes. If your page sends the form with a script, call **reset()** on the widget afterwards. [More about the widget](reference.md#the-form-widget)
+Each tick works once and expires after 5 minutes. Pass **req** as well, as above: the tick then only counts from the browser and network it was made in, so nobody can have them solved somewhere else. If your page sends the form with a script, call **reset()** on the widget afterwards. [More about the widget](reference.md#the-form-widget)
 
 This also works on pages without the checking screen. Keep **app.use(guard.node())**, because it serves the button's script, and exempt the pages with **protect**.
 
@@ -339,9 +339,12 @@ import { WebSocketServer } from "ws";
 
 const sockets = new WebSocketServer({ noServer: true });
 
+const origins = ["https://example.com"]; // your site, as in the address bar
+
 server.on("upgrade", async (req, socket, head) => {
-  const sameSite = req.headers.origin && new URL(req.headers.origin).host === req.headers.host;
-  if (!sameSite || !(await guard.isVerified(req))) return socket.destroy();
+  socket.on("error", () => {}); // without this, a connection that breaks here ends the process
+  const ok = origins.includes(req.headers.origin) && (await guard.isVerified(req).catch(() => false));
+  if (!ok) return socket.destroy();
   sockets.handleUpgrade(req, socket, head, (ws) => ws.send("hello"));
 });
 ```
