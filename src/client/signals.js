@@ -64,7 +64,7 @@ function tampered() {
       if (!d.get || !isNative(d.get, p)) out.push(p);
     }
   }
-  if (safe(() => Object.getOwnPropertyNames(navigator).length, 0) > 0) out.push("own-props");
+  if (safe(() => Object.getOwnPropertyNames(navigator), []).some((p) => p in Navigator.prototype)) out.push("own-props");
   // Methods stealth kits like to wrap (WebGL vendor spoofing, permission
   // and media-query fakes). A Proxy loses the function name in toString.
   const methods = [
@@ -124,12 +124,14 @@ function devtools() {
 }
 
 async function permissions() {
-  return safe(async () => {
+  try {
     // On plain http, Firefox and Safari always report this mismatch.
     if (!window.isSecureContext || !navigator.permissions || !window.Notification) return false;
     const st = await navigator.permissions.query({ name: "notifications" });
     return Notification.permission === "denied" && st.state === "prompt";
-  }, false);
+  } catch {
+    return false;
+  }
 }
 
 // A web proxy that rewrites pages has to get rid of their Content Security

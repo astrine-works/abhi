@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+export type ProtectionLevel = "relaxed" | "balanced" | "strict";
 export type BotCategory = "filter" | "scanner" | "ai" | "seo" | "search" | "preview" | "tool" | "headless" | "generic";
 export type BotAction = "allow" | "block" | "challenge" | "verify";
 export type NetworkList = "allow" | "block" | "filter" | "datacenter";
@@ -69,12 +70,12 @@ export interface ShieldOptions {
 export interface Options {
   /** At least 16 characters, the same on every instance. Random if left out. */
   secret?: string;
+  protection?: ProtectionLevel;
   protect?: (ctx: Context) => boolean | Promise<boolean>;
   trustProxy?: boolean | number | "cloudflare" | "bunny";
   store?: Store;
   log?: (event: LogEvent) => unknown;
   panel?: string | { password?: string; refresh?: number };
-  detectFilters?: boolean;
   bots?: Partial<Record<BotCategory, BotAction>>;
   allowSearchEngines?: boolean;
   ranges?: Partial<Record<NetworkList, Range[]>>;
@@ -115,7 +116,6 @@ export interface Guard {
   validate(token: string | null | undefined): Promise<{ ok: true; score: number } | { ok: false; replay?: true }>;
   isVerified(request: Request | IncomingMessage, info?: { ip?: string; remoteAddress?: string }): Promise<boolean>;
   preload(): Promise<void>;
-  filterStats(): FilterSummary | null;
   flooding(ip: string): boolean;
   connecting(ip: string): boolean;
   handle(ctx: Context & { readBody(max: number): Promise<string> }): Promise<Response | null>;
@@ -131,6 +131,3 @@ export function classifyUA(ua: string): { cat: BotCategory; name: string } | nul
 export function parseUA(ua?: string): { engine: string; browser: string; os: string; mobile: boolean; major: number; webview: boolean };
 export const UA_SIGNATURES: { cat: BotCategory; name: string; re: RegExp }[];
 export const FILTER_NETWORKS: { cidr: string; label: string }[];
-
-export { FILTER_EXTENSIONS, detectFilterExtensions, createFilterTracker } from "../shared/filters.js";
-import type { FilterSummary } from "../shared/filters.js";

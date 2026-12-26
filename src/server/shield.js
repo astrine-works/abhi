@@ -17,7 +17,7 @@
 // Counting happens in memory, per instance, so a flood costs no store traffic.
 // Only the "we're under attack" flag is shared through the store.
 
-const DEFAULTS = { attackAt: 600, attackMs: 300_000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100, maxUnsolved: 30 };
+export const SHIELD_DEFAULTS = { attackAt: 600, attackMs: 300_000, extraBits: 2, attackPassTTL: 900, maxNewPerSecond: 100, maxUnsolved: 30 };
 const MAX_CLIENTS = 100_000;
 const FLAG = "sh:attack";
 const REREAD_MS = 2000;
@@ -26,8 +26,8 @@ const SHARE = 100; // clients it takes, at least, to start attack mode
 
 export function createShield(input, store) {
   if (!input) return null;
-  const opt = { ...DEFAULTS, ...(input === true ? {} : input) };
-  for (const k of Object.keys(DEFAULTS)) {
+  const opt = { ...SHIELD_DEFAULTS, ...(input === true ? {} : input) };
+  for (const k of Object.keys(SHIELD_DEFAULTS)) {
     if (!(opt[k] >= 0)) throw new Error(`abhi: shield.${k} must be a number >= 0`);
   }
 
@@ -50,7 +50,7 @@ export function createShield(input, store) {
     if (inMinute > opt.attackAt) return false;
     if (who) {
       const n = from.get(who) || 0;
-      if (n >= share) return false;
+      if (n >= share || (!n && from.size >= MAX_CLIENTS)) return false;
       from.set(who, n + 1);
     }
     return ++inMinute > opt.attackAt;

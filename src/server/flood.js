@@ -7,11 +7,11 @@ import { clientKey, networkKey } from "./ip.js";
 
 const WINDOW_MS = 60_000;
 const MAX_KEYS = 200_000;
-// Anyone can get a /48 for free, and it holds 65,536 of the /64s we count by.
+// Anyone can get a /24 or /48 for free, holding 256 addresses or 65,536 /64s.
 export const SITE_FACTOR = 8;
 
-/** IPv6 only: the /48 around a client's /64, else null. */
-export const siteOf = (ip, client) => (client.endsWith("/64") ? networkKey(ip, "subnet") : null);
+/** The /24 (IPv4) or /48 (IPv6) around a client, else null. */
+export const siteOf = (ip, client) => (client.endsWith("/32") || client.endsWith("/64") ? networkKey(ip, "subnet") : null);
 
 export function createClientLimit(limit) {
   const siteLimit = limit * SITE_FACTOR;
@@ -34,8 +34,8 @@ export function createClientLimit(limit) {
       roll();
       const client = clientKey(ip), site = siteOf(ip, client);
       const n = hits.get(client) || 0, m = (site && hits.get(site)) || 0;
-      // Beyond the limit nothing is counted: one flooding /64 must not use up
-      // its neighbours' share of the /48, nor a full /48 our memory.
+      // Beyond the limit nothing is counted: one flooding client must not use
+      // up its neighbours' share of the site, nor a full site our memory.
       if (n > limit || m > siteLimit) return 2;
       hits.set(client, n + weight);
       if (site) hits.set(site, m + weight);

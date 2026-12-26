@@ -18,7 +18,8 @@
 - **Stops rewriting web proxies.** Service-worker proxies such as dynamo have to drop your Content Security Policy, and the checking screen notices.
 - **Knows the filters.** Securly, Deledao, GoGuardian, Lightspeed, Cisco, Zscaler, Fortiguard, iboss and dozens more are blocked on sight.
 - **Holds up in a flood.** Per-client limits, a waiting line for new visitors, and connection-level protection for Node servers with no CDN in front.
-- **A panel.** See what's being refused and why at `/.abhi/panel`, and optionally [which web filters your visitors have](docs/configuration.md#detectfilters).
+- **Fits the crowd.** `protection: "relaxed"` gives schools and shared networks more room; `"strict"` tightens limits, puzzles and flood thresholds for a small portfolio.
+- **A panel.** See what's being refused and why at `/.abhi/panel`.
 - **Zero dependencies.** One import works on Node, Express, Fastify, Bun, Deno, Cloudflare Workers and Hono.
 
 ## Quick start
@@ -50,6 +51,7 @@ Before you go live:
 - **Behind a proxy or CDN?** Set [`trustProxy`](docs/configuration.md#trustproxy), or all your visitors share one rate limit.
 - **Visitors connect straight to Node?** Add [`harden`](docs/configuration.md#harden) and the [firewall rules](docs/hosting.md#firewall-rules).
 - **Webhooks, apps or uptime monitors?** Exempt them with [`protect`](docs/configuration.md#protect).
+- **Many students behind one school network?** Start with [`protection: "relaxed"`](docs/configuration.md#protection).
 - **More than one process?** Share a [`store`](docs/configuration.md#store).
 
 **Web-standard servers** (Bun, Deno, Hono: anything with `Request` / `Response`):
@@ -89,7 +91,7 @@ app.post("/api/comment", guard.api({ limit: 10 }).node(), postComment);
 **Panel** (read-only, password protected, [details](docs/configuration.md#panel)):
 
 ```js
-abhi({ secret, panel: { password: process.env.ABHI_PANEL_PASSWORD }, detectFilters: true });
+abhi({ secret, panel: { password: process.env.ABHI_PANEL_PASSWORD } });
 ```
 
 ## How it stops bots
@@ -175,7 +177,7 @@ Members do feel a botnet flood: their median page went from 1ms to about 0.3s wh
 ```
 src/server/   guard, risk scoring, bot database, tokens, pages, blocked screen, panel, shield, Node hardening, Redis and Cloudflare stores
 src/client/   checking-screen script, environment checks, worker pool, widget
-src/shared/   scrypt (JS), the WASM ROMix emitter, signal masking, filter detection
+src/shared/   scrypt (JS), the WASM ROMix emitter, signal masking
 docs/         guide, configuration, reference, hosting
 examples/     demo server, firewall rules, Cloudflare Worker and an example blocked folder
 scripts/      build (bundles the client into src/server/assets.js), bench and flood test

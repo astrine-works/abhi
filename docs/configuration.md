@@ -11,17 +11,17 @@ const guard = abhi({
 });
 ```
 
-Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, `shield`) are merged with their defaults, so you only write what you change. Numbers and lists abhi can't work with throw when the guard is created. Unknown option names are ignored, so check your spelling.
+Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, `shield`) are merged with their defaults, so you only write what you change. [`protection`](#protection) picks the defaults for several of them; anything you set yourself wins. Numbers and lists abhi can't work with throw when the guard is created. Unknown option names are ignored, so check your spelling.
 
 | option | default | in short |
 |---|---|---|
 | [`secret`](#secret) | random, with a warning | signs passes and puzzles |
+| [`protection`](#protection) | `"balanced"` | how hard abhi guards the site |
 | [`protect`](#protect) | everything | which requests to guard |
 | [`trustProxy`](#trustproxy) | `false` | where the visitor's address comes from |
 | [`store`](#store) | in memory | shared state for more than one process |
 | [`log`](#log) | none | called for every decision |
 | [`panel`](#panel) | off | a web page showing what abhi is doing |
-| [`detectFilters`](#detectfilters) | off | count the web filters your visitors have installed |
 | [`bots`](#bots) | `"block"`, except real search engines | what happens to known bots |
 | [`allowSearchEngines`](#allowsearchengines) | `true` | let real search engines in |
 | [`ranges`](#ranges-and-networks) | web-filter ranges | lists of networks |
@@ -43,7 +43,7 @@ Options that are objects (`pow`, `thresholds`, `networks`, `rateLimit`, `bots`, 
 | [`blocked`](#blocked) | built-in page | what blocked visitors see |
 | [`status`](#status-title-and-brand) | `403` | HTTP status of the checking page |
 | [`title`](#status-title-and-brand) | `"One moment…"` | its tab title |
-| [`brand`](#status-title-and-brand) | `true` | the small "abhi · id" footer |
+| [`brand`](#status-title-and-brand) | `true` | the small "protected by abhi" link and id footer |
 
 A **client** in this document is one IPv4 address, or one IPv6 /64 (the smallest block a single customer gets).
 
@@ -61,6 +61,43 @@ openssl rand -base64 32
 - Use the same secret on every instance of one site, and a different one for each site.
 - Changing it cancels every pass at once. That's also how you revoke them all.
 - Anyone who has it can make their own passes. Keep it out of your code and your repository.
+
+### `protection`
+
+A preset that scales the limits, puzzle difficulty, score thresholds and connection defaults to the kind of visitors your site has.
+
+| level | for |
+|---|---|
+| `"relaxed"` | schools, offices and other sites where many people share one address: looser limits, easier puzzle, longer passes, higher flood thresholds |
+| `"balanced"` | the default: the values shown throughout this document |
+| `"strict"` | portfolios and other small, quiet sites: tighter limits, harder puzzle, shorter passes, lower flood thresholds |
+
+```js
+abhi({ secret, shield: true, protection: "relaxed" }); // many students behind one school network
+abhi({ secret, shield: true, protection: "strict" });  // a small portfolio
+```
+
+| option | `"relaxed"` | `"balanced"` | `"strict"` |
+|---|---|---|---|
+| `clientLimit` | `24000` | `6000` | `3000` |
+| `passLimit` | `4800` | `1200` | `600` |
+| `rateLimit.challenges` | `160` | `40` | `20` |
+| `rateLimit.verifies` | `120` | `30` | `15` |
+| `pow.bits` | `[7, 9, 10]` | `[8, 10, 11]` | `[9, 11, 12]` |
+| `thresholds.stepUp` | `40` | `30` | `25` |
+| `thresholds.block` | `85` | `70` | `60` |
+| `tokenTTL` | `43200` (12 hours) | `21600` (6 hours) | `10800` (3 hours) |
+| `strikes` | `8` | `4` | `3` |
+| [`guard.api()`](reference.md#guardapioptions) default `limit` | `240` | `60` | `30` |
+| [`harden()`](#harden) `perClient` | `1000` | `200` | `100` |
+| [`harden()`](#harden) `maxConnections` | `10000` | `5000` | `2500` |
+| `shield.attackAt` | `3000` | `600` | `300` |
+| `shield.extraBits` | `2` | `2` | `3` |
+| `shield.attackPassTTL` | `1800` | `900` | `600` |
+| `shield.maxNewPerSecond` | `400` | `100` | `50` |
+| `shield.maxUnsolved` | `120` | `30` | `15` |
+
+Anything you set explicitly overrides the preset, including one field inside `pow`, `thresholds`, `rateLimit` or `shield`. `shield` options only apply when [`shield`](#shield) is on. `harden()` uses the level of the guard you pass it.
 
 ### `protect`
 
@@ -124,7 +161,7 @@ Errors in it are swallowed, also if it's async. It runs once per refused request
 
 ### `panel`
 
-A live, read-only dashboard at `/.abhi/panel` with a traffic chart, challenges, passes, refusals and their most common reasons, the latest refused requests, whether attack mode is on, and the [filter counts](#detectfilters).
+A live, read-only dashboard at `/.abhi/panel` with a traffic chart, challenges, passes, refusals and their most common reasons, the latest refused requests, and whether attack mode is on.
 
 ```js
 abhi({ secret, panel: { password: process.env.ABHI_PANEL_PASSWORD } });
@@ -139,19 +176,6 @@ abhi({ secret, panel: { password: process.env.ABHI_PANEL_PASSWORD } });
 - **Guessing is limited** to 120 tries a minute per client.
 - **Counts are per process** and start again when it restarts. With several instances or on Cloudflare Workers each shows only its own share; use [`log`](#log) for totals.
 - It shows visitors' addresses and user agents, like your logs do. Give the password only to people who may read those.
-
-### `detectFilters`
-
-Counts which school and web filter extensions visitors have installed. While the checking screen runs, desktop Chromium browsers try to load a file that each extension shares with web pages, and report the ones that loaded. Read the counts on the [`panel`](#panel) or with [`guard.filterStats()`](reference.md#others).
-
-```js
-abhi({ secret, detectFilters: true });
-```
-
-- **Lower bounds.** Extensions that share no file with web pages can't be detected (Cisco, DyKnow and Smoothwall among them), and vendors can change theirs in any release. The panel lists which filters it can't see, and marks probes that couldn't be tested.
-- Only visitors who pass are counted, once a day per browser. Counts are per process.
-- It changes no score and blocks nobody.
-- **Tell your visitors.** Looking for installed extensions is a form of fingerprinting, and many people behind school filters are children. Say so in your privacy policy, and check the rules that apply to you.
 
 ## Who gets in
 
@@ -321,7 +345,7 @@ All of these answer `429` when they're hit. [Hosting](hosting.md#tuning-the-limi
 | `passLimit` | requests with a pass | pass | the store |
 | [`guard.api()`](reference.md#guardapioptions) | requests to a route | client | the store |
 
-IPv6 addresses are counted by /48 as well, with 8 times the room (`clientLimit`) or 10 times (`rateLimit` and `api()`). Otherwise anyone with a /48 would have 65,536 separate allowances.
+IPv4 addresses are also counted by /24, and IPv6 addresses by /48, with 8 times the room (`clientLimit`) or 10 times (`rateLimit` and `api()`). Otherwise anyone with a /24 or /48 would have hundreds or 65,536 separate allowances.
 
 ### `rateLimit`
 
@@ -333,7 +357,7 @@ IPv6 addresses are counted by /48 as well, with 8 times the room (`clientLimit`)
 
 abhi's own files (scripts and your blocked page) are limited to 10 times `challenges` a minute.
 
-Raise these if hundreds of people share one address, as in a school. Raising `challenges` also lets more of them through the [waiting line](#shield) at once.
+Raise these if hundreds of people share one address, as in a school, or use [`protection: "relaxed"`](#protection). Raising `challenges` also lets more of them through the [waiting line](#shield) at once.
 
 ### `passLimit`
 
@@ -378,12 +402,14 @@ abhi({ secret, shield: { attackAt: 3000, maxNewPerSecond: 500 } });
 
 | field | default | meaning |
 |---|---|---|
-| `attackAt` | `600` | new visitors in a minute that start attack mode. One address, or IPv6 /48, counts for at most a hundredth of it, so it takes at least 100 of them. |
+| `attackAt` | `600` | new visitors in a minute that start attack mode. One IPv4 /24 or IPv6 /48 counts for at most a hundredth of it, so it takes at least 100 of them. |
 | `attackMs` | `300000` | how long attack mode lasts after that |
 | `extraBits` | `2` | how much harder the puzzle gets: each one doubles the work |
 | `attackPassTTL` | `900` | longest a pass can last in attack mode, in seconds |
 | `maxNewPerSecond` | `100` | new visitors in a second before the rest wait in line |
 | `maxUnsolved` | `30` | during attack mode, checking pages one client can be sent in a minute without solving any. After that it gets an empty `429`. |
+
+The table shows the defaults for `protection: "balanced"`; the other levels change `attackAt`, `extraBits`, `attackPassTTL`, `maxNewPerSecond` and `maxUnsolved` ([table](#protection)).
 
 - **Empty answers.** Whatever the shield turns away is answered without a body, so a client that refuses to read can't make your server, or the proxy in front, hold on to it.
 - **Waiting line.** Visitors over `maxNewPerSecond` get an empty answer whose `refresh` header reloads the page after 2 to 5 seconds, and a signed cookie that lets them in through a separate line with 10 times the room. A flood that ignores cookies can't push them out.
@@ -442,7 +468,7 @@ Details:
 
 ### `status`, `title` and `brand`
 
-The checking page's HTTP status, its tab title, and whether the "abhi · id" footer is shown (on the built-in blocked page too). Keep `status` an error code, so that caches and crawlers don't take the checking page for your content.
+The checking page's HTTP status, its tab title, and whether the small "protected by abhi" link and id footer are shown (on the built-in blocked page too). Keep `status` an error code, so that caches and crawlers don't take the checking page for your content.
 
 ## `harden()`
 
@@ -457,9 +483,11 @@ For a Node server that visitors connect to directly. Middleware only sees comple
 | option | default | meaning |
 |---|---|---|
 | `maxConnections` | `5000` | open connections in total. When it's full, whoever has waited longest without asking for anything is dropped, then the oldest unfinished upload, then someone who stopped reading. |
-| `perClient` | `200` | open connections per client, and 8 times that per IPv6 /48. Private addresses are exempt. |
+| `perClient` | `200` | open connections per client, and 8 times that per IPv4 /24 or IPv6 /48. Private addresses are exempt. |
 | `headersMs` | `10000` | time to send a complete request header |
 | `stalledMs` | `60000` | how long a client may stop reading a response |
+
+`perClient` and `maxConnections` default from the guard's [`protection`](#protection) level; the table shows `"balanced"`.
 
 - It also refuses connections from clients over [`clientLimit`](#clientlimit), after a few extra.
 - Keep `maxConnections` well under the process's open file limit (`ulimit -n`).

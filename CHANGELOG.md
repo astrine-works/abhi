@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0
+
+- New `protection` option: `"relaxed"`, `"balanced"` (default) or `"strict"` scales rate limits, puzzle difficulty, score thresholds, pass lifetime, strikes, `shield` defaults, `harden()` defaults and `guard.api()` default limits. Explicit options still override any preset value
+- The checking and blocked pages now say "protected by abhi" and link to the project; `brand: false` removes it
+- `/verify` now rejects bodies over 64 KiB, including GET-header and parsed Node bodies
+- IPv4 rate and connection limits now aggregate by `/24`, as IPv6 does by `/48`, including `harden()`. Sites with many visitors sharing one network may want `protection: "relaxed"`
+- Shield attack-mode is bounded to 100,000 clients per minute
+- Potentially fixed an issue with iPad's attempting to access a website using abhi
+
 ## 0.7.0
 
 - **Security:** a script without a browser could get a pass by solving the puzzle and sending a made-up browser report. Every challenge, in the checking screen and the form widget, now also asks where a browser puts about 20 boxes with random CSS (`sig:layout`). This raises the effort, it isn't proof of a browser: see [the layout probe](docs/reference.md#the-layout-probe)

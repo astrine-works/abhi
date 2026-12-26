@@ -353,7 +353,7 @@ A flood that ignores cookies gets stuck at step 6 while browsers move up in line
 
 ## Tuning the limits
 
-The defaults suit a small or medium site on one process.
+The `"balanced"` defaults suit a small or medium site on one process. For a school or another site with many visitors behind one address, try [`protection: "relaxed"`](configuration.md#protection) first; for a small quiet site, `"strict"`. Then tune individual numbers:
 
 | what you see | change |
 |---|---|

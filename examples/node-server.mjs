@@ -13,7 +13,6 @@ const guard = abhi({
   // A folder with index.html (+ any css/images). Set ABHI_BLOCKED=builtin to see the default page.
   // ABHI_PANEL_PASSWORD (12+ chars) turns on http://localhost:8787/.abhi/panel
   panel: process.env.ABHI_PANEL_PASSWORD && { password: process.env.ABHI_PANEL_PASSWORD },
-  detectFilters: true,
   blocked: process.env.ABHI_BLOCKED === "builtin" ? undefined : fileURLToPath(new URL("./blocked", import.meta.url)),
   log: (e) => console.log(`[abhi] ${e.type.padEnd(9)} ${e.ip || "-"} ${e.path} ${(e.reasons || []).join(" ")}${e.score !== undefined ? ` score=${e.score}` : ""}${e.ms ? ` ${e.ms}ms` : ""}`),
 });

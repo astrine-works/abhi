@@ -140,6 +140,7 @@ export function signalRisk(sig, ctx, boxes) {
   const httpUA = ctx.headers.get("user-agent") || "";
   const p = parseUA(httpUA);
   const ua = String(sig.ua || "");
+  const touchOS = p.os === "ios" || (p.os === "mac" && sig.mtp > 1);
 
   // --- definitive: only under automation, fake DOMs or rewriting proxies ---
   if (Array.isArray(sig.auto) && sig.auto.length) block(`sig:automation:${names(sig.auto)}`);
@@ -156,7 +157,7 @@ export function signalRisk(sig, ctx, boxes) {
   // --- strong: identity inconsistencies -----------------------------------
   if (ua !== httpUA) add(50, "sig:ua-differs-from-http");
   if (sig.wua && sig.wua !== ua) add(45, "sig:worker-ua-differs");
-  if (sig.wpl && sig.pl && sig.wpl !== sig.pl) add(35, "sig:worker-platform-differs");
+  if (!touchOS && sig.wpl && sig.pl && sig.wpl !== sig.pl) add(35, "sig:worker-platform-differs");
   if (sig.whc && sig.hc && sig.whc !== sig.hc) add(25, "sig:worker-cores-differ");
   if (sig.wlang && sig.lang && sig.wlang !== (sig.lang || []).join(",")) add(25, "sig:worker-lang-differs");
   if (sig.eng && p.engine !== "?" && sig.eng !== p.engine) add(50, `sig:engine:${short(sig.eng)}-vs-${p.engine}`);
@@ -189,7 +190,7 @@ export function signalRisk(sig, ctx, boxes) {
   const scr = Array.isArray(sig.scr) ? sig.scr : [];
   const [sw, sh, , , ow, oh, iw, ih] = scr;
   if (!sw || !sh) add(30, "sig:no-screen");
-  if (ow === 0 && oh === 0 && !sig.fr) add(30, "sig:zero-outer-window");
+  if (ow === 0 && oh === 0 && !sig.fr && !p.mobile && !touchOS) add(30, "sig:zero-outer-window");
   if (iw > sw + 8 && sw > 0 && !p.mobile) add(15, "sig:viewport-wider-than-screen");
   if (sw === 800 && sh === 600 && !p.mobile) add(15, "sig:default-800x600");
   if (!Array.isArray(sig.lang) || sig.lang.length === 0) add(30, "sig:no-languages");
@@ -203,7 +204,7 @@ export function signalRisk(sig, ctx, boxes) {
   if (sig.gl === null) add(10, "sig:no-webgl");
   else if (SOFTWARE_GL.test(String(glStr(sig.gl))) || SOFTWARE_GL.test(String(glStr(sig.wgl)))) add(30, "sig:software-gl");
   if (glStr(sig.glp) && glStr(sig.gl) && glStr(sig.glp) !== glStr(sig.gl)) add(50, "sig:gpu-spoofed");
-  else if (glStr(sig.wgl) && glStr(sig.gl) && glStr(sig.wgl) !== glStr(sig.gl)) add(40, "sig:worker-gpu-differs");
+  else if (!touchOS && glStr(sig.wgl) && glStr(sig.gl) && glStr(sig.wgl) !== glStr(sig.gl)) add(40, "sig:worker-gpu-differs");
   if (/^(?:utc|etc\/utc|gmt|etc\/gmt|universal)$/i.test(String(sig.tz || ""))) add(8, "sig:utc-timezone");
   if (sig.hl === 1 && sig.ref === false) add(3, "sig:fresh-tab");
 

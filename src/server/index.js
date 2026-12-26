@@ -20,9 +20,6 @@
 //
 //   // Cloudflare Workers with shared state: see ./cloudflare.js
 //
-//   // Admin panel at /.abhi/panel, with web-filter extension counts:
-//   abhi({ secret, panel: { password }, detectFilters: true });
-//
 // See README.md for the full option list.
 
 import { FILTER_NETWORKS } from "./bots.js";
@@ -35,27 +32,27 @@ import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./i
 import { renderChallenge } from "./page.js";
 import { createProbe } from "./probe.js";
 import { createBlocked } from "./blocked.js";
-import { createShield } from "./shield.js";
+import { createShield, SHIELD_DEFAULTS } from "./shield.js";
+import { PROTECTION_LEVELS, PROTECTION_PRESETS } from "./protection.js";
 import { createClientLimit, siteOf } from "./flood.js";
 import { createStats } from "./stats.js";
 import { createPanel } from "./panel.js";
 import { Reply, toResponse } from "./reply.js";
-import { parseUA, requestRisk, signalRisk } from "./risk.js";
+import { requestRisk, signalRisk } from "./risk.js";
 import { memoryStore, withDeadline } from "./store.js";
 import { leadingZeroBits, powInput } from "../shared/pow.js";
 import { decodeSignals } from "./signals.js";
-import { createFilterTracker } from "../shared/filters.js";
 
 export { memoryStore } from "./store.js";
 export { classifyUA, UA_SIGNATURES, FILTER_NETWORKS } from "./bots.js";
 export { parseUA } from "./risk.js";
-export { FILTER_EXTENSIONS, detectFilterExtensions, createFilterTracker } from "../shared/filters.js";
 
 const BOT_ACTIONS = ["allow", "block", "challenge", "verify"];
 const NETWORK_ACTIONS = ["allow", "block", "risky"];
 const BOT_CATEGORIES = ["filter", "scanner", "ai", "seo", "search", "preview", "tool", "headless", "generic"];
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const MAX_PROVING = 64; // answers being checked at once; one takes ~16 scrypts
+const MAX_BODY = 64 * 1024;
 const BODY_MS = 10_000; // to send an answer
 const STORE_MS = 2000; // for a shared store to answer
 const REFUSED_WEIGHT = 6; // towards clientLimit. Browsers rarely get refused, floods always do.
@@ -67,6 +64,7 @@ const SHARED_BAN = 2;
 const tierFor = (score) => (score >= 40 ? 2 : score >= 20 ? 1 : 0);
 
 const DEFAULTS = {
+  protection: "balanced",
   prefix: "/.abhi",
   cookie: "abhi_pass",
   tokenTTL: 6 * 3600,
@@ -92,14 +90,25 @@ const defined = (o = {}) => Object.fromEntries(Object.entries(o).filter(([, v]) 
 
 export function abhi(input = {}) {
   const options = defined(input);
+  const level = options.protection ?? DEFAULTS.protection;
+  const preset = Object.hasOwn(PROTECTION_PRESETS, level) ? PROTECTION_PRESETS[level] : PROTECTION_PRESETS.balanced;
+  const apiLimit = preset.apiLimit;
   const cfg = {
     ...DEFAULTS,
+    ...preset.guard,
     ...options,
-    pow: { ...DEFAULTS.pow, ...defined(options.pow) },
-    thresholds: { ...DEFAULTS.thresholds, ...defined(options.thresholds) },
+    pow: { ...DEFAULTS.pow, ...preset.pow, ...defined(options.pow) },
+    thresholds: { ...DEFAULTS.thresholds, ...preset.thresholds, ...defined(options.thresholds) },
     networks: { ...DEFAULTS.networks, ...defined(options.networks) },
-    rateLimit: { ...DEFAULTS.rateLimit, ...defined(options.rateLimit) },
+    rateLimit: { ...DEFAULTS.rateLimit, ...preset.rateLimit, ...defined(options.rateLimit) },
   };
+  if (cfg.shield) {
+    cfg.shield = {
+      ...SHIELD_DEFAULTS,
+      ...preset.shield,
+      ...(cfg.shield === true ? {} : defined(cfg.shield)),
+    };
+  }
   cfg.bots = Object.fromEntries(BOT_CATEGORIES.map((c) => [c, "block"]));
   if (options.allowSearchEngines ?? DEFAULTS.allowSearchEngines) cfg.bots.search = "verify";
   Object.assign(cfg.bots, defined(options.bots));
@@ -134,12 +143,11 @@ export function abhi(input = {}) {
   const late = createClientLimit(cfg.clientLimit / 4);
   // Answers per client before the store is asked. Loose enough to never refuse
   // what `rateLimit` allows: its windows can overlap ours by one more, and it
-  // gives a /48 10 times the room instead of 8.
+  // gives a /24 or /48 10 times the room instead of 8.
   const answers = createClientLimit(1.25 * cfg.rateLimit.verifies * (Math.ceil(60_000 / cfg.rateLimit.windowMs) + 1));
   const waitCookie = `${cfg.cookie}_wait`;
   const panel = createPanel(cfg.panel);
   const stats = panel ? createStats() : null;
-  const filters = cfg.detectFilters ? createFilterTracker() : null;
   let warnedNoIP = false, warnedProxy = false;
   let proving = 0;
 
@@ -318,7 +326,7 @@ export function abhi(input = {}) {
     });
     return new Reply(ctx.method === "HEAD" ? null : html, {
       status: cfg.status,
-      headers: pageHeaders(nonce, !!filters),
+      headers: pageHeaders(nonce),
     });
   }
 
@@ -378,7 +386,6 @@ export function abhi(input = {}) {
       ...stats.snapshot(),
       host: ctx.url.host,
       attack: shield ? await shield.underAttack() : null,
-      filters: filters && filters.summary(),
     }, b64u(randomBytes(16)), ctx.url.searchParams);
   }
 
@@ -403,7 +410,8 @@ export function abhi(input = {}) {
 
     let body;
     try {
-      const raw = ctx.method === "GET" ? ctx.headers.get("x-abhi-body") : await ctx.readBody(64 * 1024);
+      const raw = ctx.method === "GET" ? ctx.headers.get("x-abhi-body") : await ctx.readBody(MAX_BODY);
+      if (typeof raw !== "string" || raw.length > MAX_BODY) return json(400, { ok: false, r: "bad-request" });
       body = JSON.parse(raw);
     } catch {
       return json(400, { ok: false, r: "bad-request" });
@@ -483,10 +491,6 @@ export function abhi(input = {}) {
       const token = await seal(key, "wtk", { id, exp: Date.now() + 5 * 60_000, s: score, nk: ch.nk, uh: ch.uh });
       return json(200, { ok: true, token });
     }
-    // Only the checking screen looks for filters, and only says so when it did.
-    if (filters && Array.isArray(sig.ext)) {
-      filters.record(null, sig.ext, { chromeOs: parseUA(ctx.headers.get("user-agent") || "").os === "chromeos" });
-    }
     const token = await issueToken(key, ctx, ch.tier, ttl);
     const cookie = `${cfg.cookie}=${token}; Path=/; Max-Age=${ttl}; SameSite=Lax${ctx.https ? "; Secure" : ""}`;
     // In the body too, for the page to set itself: some CDNs strip Set-Cookie.
@@ -536,7 +540,6 @@ export function abhi(input = {}) {
     const t = await seal(key, "chl", ch);
     const { tree } = createProbe(await probeSeed(key, id));
     const client = { t, s: ch.s, n: N, r, c: count, b, d: tree, p: prefix, v: ASSET_VERSION };
-    if (filters && kind === "gate") client.x = 1;
     return { id, tier, client };
   }
 
@@ -725,8 +728,6 @@ export function abhi(input = {}) {
   const guard = {
     config: cfg,
     store: cfg.store || store,
-    /** Counts of web-filter extensions seen by this instance, or null without `detectFilters`. */
-    filterStats: () => (filters ? filters.summary() : null),
     /** Load the custom blocked page now (so a bad path fails at boot, not on the first block). */
     preload: () => blocked.preload(),
     handle: async (ctx) => toResponse(await handle(ctx)),
@@ -754,7 +755,7 @@ export function abhi(input = {}) {
      * pass cookie. Routes with the same settings share one rate limit; give
      * them different `name`s to count them separately.
      */
-    api({ limit = 60, windowMs = 60_000, captcha = false, name } = {}) {
+    api({ limit = apiLimit, windowMs = 60_000, captcha = false, name } = {}) {
       if (!(limit >= 1 && windowMs >= 1)) throw new Error("abhi: api limit and windowMs must be positive");
       // Derived from the settings, not a counter: in a Worker this is called
       // inside each request, and a new bucket every time would limit nothing.
@@ -804,9 +805,14 @@ export function abhi(input = {}) {
     return makeCtx({
       method: req.method, url, headers, ip: nodeIP(req), rewritten,
       readBody: (max) => new Promise((resolve, reject) => {
-        if (typeof req.body === "string") return resolve(req.body);
-        if (req.body instanceof Uint8Array) return resolve(Buffer.from(req.body).toString("utf8"));
-        if (req.body && typeof req.body === "object") return resolve(JSON.stringify(req.body));
+        if (typeof req.body === "string") return req.body.length > max ? reject(new Error("too large")) : resolve(req.body);
+        if (req.body instanceof Uint8Array) {
+          return req.body.length > max ? reject(new Error("too large")) : resolve(Buffer.from(req.body).toString("utf8"));
+        }
+        if (req.body && typeof req.body === "object") {
+          const text = JSON.stringify(req.body);
+          return text.length > max ? reject(new Error("too large")) : resolve(text);
+        }
         // Something upstream already drained the stream: "end" will never fire.
         if (req.readableEnded) return reject(new Error("body already read"));
         const slow = setTimeout(() => { reject(new Error("too slow")); req.destroy(); }, BODY_MS);
@@ -837,6 +843,7 @@ function validate(cfg) {
   if (!Array.isArray(bits) || !bits.length || !bits.every((b) => b >= 0 && b <= 24)) throw new Error("abhi: pow.bits must be a non-empty array of 0..24");
   // A typo in any of these would fail silently, and open.
   if (!["subnet", "exact", "none"].includes(cfg.bind)) throw new Error('abhi: bind must be "subnet", "exact" or "none"');
+  if (!PROTECTION_LEVELS.includes(cfg.protection)) throw new Error(`abhi: protection must be one of ${PROTECTION_LEVELS.join(", ")}`);
   if (!/^\/[^?#]*[^?#/]\/*$/.test(cfg.prefix)) throw new Error('abhi: prefix must be a path such as "/.abhi"');
   if (cfg.secret !== undefined && String(cfg.secret).length < 16) throw new Error("abhi: secret must be at least 16 characters");
   if (!(cfg.passLimit === false || cfg.passLimit >= 0)) throw new Error("abhi: passLimit must be a number of requests per minute, or false");
@@ -970,7 +977,7 @@ async function asset(code, ctx) {
   });
 }
 
-function pageHeaders(nonce, probing) {
+function pageHeaders(nonce) {
   return {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store, max-age=0",
@@ -981,7 +988,7 @@ function pageHeaders(nonce, probing) {
     "x-abhi": "challenge",
     "content-security-policy":
       `default-src 'none'; script-src 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'nonce-${nonce}'; ` +
-      `connect-src 'self'${probing ? " chrome-extension:" : ""}; worker-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      `connect-src 'self'; worker-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
   };
 }
 

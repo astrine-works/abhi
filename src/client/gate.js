@@ -1,6 +1,5 @@
 // Drives the interstitial: collect signals + solve, verify, then fade into
 // the real page. Progress is eased per frame so the ring never jumps.
-import { detectFilterExtensions } from "../shared/filters.js";
 import { maskSignals } from "../shared/mask.js";
 import { collectSignals, watchInput } from "./signals.js";
 import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
@@ -73,20 +72,11 @@ import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
   const hi = warmup(cfg.p, cfg.v);
   const t0 = performance.now();
 
-  // Only desktop Chromium runs extensions. One count a day per browser, which
-  // the browser remembers itself, so the server needs no visitor ID for it.
-  const counted = "abhi:f";
-  const probe = cfg.x && /Chrome\//.test(navigator.userAgent) && !/Android|Mobile/.test(navigator.userAgent) &&
-    !(() => { try { return Date.now() - localStorage.getItem(counted) < 86_400_000; } catch { return false; } })()
-    ? detectFilterExtensions() : null;
-
   async function round(ch) {
-    const [nonces, sig, found] = await Promise.all([
+    const [nonces, sig] = await Promise.all([
       solve(ch, setProgress),
       hi.then((w) => collectSignals(ch, w)),
-      probe,
     ]);
-    if (found) sig.ext = found;
     sig.ev = input.count;
     sig.ms = Math.round(performance.now() - t0);
     const g = b64u(maskSignals(new TextEncoder().encode(JSON.stringify(sig)), unb64u(ch.s)));
@@ -114,7 +104,6 @@ import { b64u, post, shutdown, solve, unb64u, warmup } from "./solver.js";
         // For a CDN that strips Set-Cookie. Where the HttpOnly one arrived, the
         // browser ignores this.
         document.cookie = data.cookie;
-        if (probe) try { localStorage.setItem(counted, Date.now()); } catch {}
         shutdown();
         input.stop();
         target = 1;

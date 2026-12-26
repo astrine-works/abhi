@@ -237,7 +237,7 @@ Only turn this on if visitors can't reach your server directly. Otherwise they c
 
 ## Flood (DDoS) protection
 
-These are always on:
+These are always on, with the limits for `protection: "balanced"`:
 
 | What | Limit |
 | --- | --- |
@@ -246,7 +246,7 @@ These are always on:
 | Requests from one pass | 1200 a minute |
 | Requests from one address, all passes together | 6000 a minute |
 
-An office or school often shares one address. If real visitors hit these, [raise them](hosting.md#tuning-the-limits).
+An office or school often shares one address. **Many students behind one school network?** Set `protection: "relaxed"`: it raises these and the other limits, makes the puzzle a little easier and raises the flood thresholds. A **small portfolio** can use `protection: "strict"` for tighter limits, a harder puzzle and a lower flood threshold. [Protection levels](configuration.md#protection) shows every number. If real visitors still hit individual limits, [raise them](hosting.md#tuning-the-limits).
 
 **shield: true** adds two more defences. Neither one touches people who already have a pass.
 
@@ -393,7 +393,7 @@ From 0.4:
 - A list in `ranges.block` now wins over a bot you allow.
 - `protect` no longer exempts a path spelled with `//`, needless escapes or a hidden `..` unless its plain spelling is exempt too.
 - Bans for strikes and the trap link no longer cut off visitors who already hold a pass at the same address. Bans set by hand still do.
-- New: the [panel](configuration.md#panel) and [`detectFilters`](configuration.md#detectfilters).
+- New: the [panel](configuration.md#panel).
 - Fixed: visitors at 150% or 175% display scaling, or using an iPad's desktop view, were blocked.
 
 From 0.3:

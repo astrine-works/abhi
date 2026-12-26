@@ -9,7 +9,6 @@ What abhi exports, answers and logs. Options are in [configuration](configuratio
 - [Responses](#responses)
 - [Log events](#log-events)
 - [Reasons and scores](#reasons-and-scores)
-- [Filter detection](#filter-detection)
 - [Stores](#stores)
 - [Cookies and data](#cookies-and-data)
 
@@ -17,11 +16,10 @@ What abhi exports, answers and logs. Options are in [configuration](configuratio
 
 | from | exports |
 |---|---|
-| `@astrine-works/abhi` | `abhi` (also the default export), `memoryStore`, `classifyUA`, `parseUA`, `UA_SIGNATURES`, `FILTER_NETWORKS`, `FILTER_EXTENSIONS`, `detectFilterExtensions`, `createFilterTracker` |
+| `@astrine-works/abhi` | `abhi` (also the default export), `memoryStore`, `classifyUA`, `parseUA`, `UA_SIGNATURES`, `FILTER_NETWORKS` |
 | `@astrine-works/abhi/node` | `harden` |
 | `@astrine-works/abhi/redis` | `redisStore` |
 | `@astrine-works/abhi/cloudflare` | `cloudflare`, `AbhiStore`, `durableStore` |
-| `@astrine-works/abhi/filters` | the last three above, safe to bundle for the browser |
 | `@astrine-works/abhi/pow` | the puzzle itself: `createScrypt`, `powInput`, `leadingZeroBits`, … |
 
 `classifyUA(userAgent)` returns `{ cat, name }` for a known bot, else `null`. It's handy for testing a user agent against the [categories](configuration.md#bots).
@@ -52,7 +50,7 @@ Extra rules for an API route. Returns an object with `.node()` and `.fetch(reque
 
 | option | default | meaning |
 |---|---|---|
-| `limit` | `60` | requests per client per window |
+| `limit` | `60` (`240` relaxed, `30` strict) | requests per client per window |
 | `windowMs` | `60000` | the window |
 | `captcha` | `false` | needs a fresh form token in the `x-abhi-token` header, in place of a pass |
 | `name` | from the settings | routes with the same name share one limit. Without names, routes with the same settings do. |
@@ -86,7 +84,6 @@ Resolves to `true` if the request carries a valid pass and its client isn't bann
 | | |
 |---|---|
 | `guard.preload()` | loads the custom blocked page now |
-| `guard.filterStats()` | counts per web filter since this process started, or `null` without [`detectFilters`](configuration.md#detectfilters) |
 | `guard.flooding(ip)` | is this address over `clientLimit`? Synchronous, and per process. |
 | `guard.store` | the store in use |
 | `guard.config` | the options after merging. Changing them later isn't supported. |
@@ -289,38 +286,6 @@ Checked in Chrome 87 and 150, Firefox 78 and 161, and WebKitGTK, at several zoom
 | `replay` | the answer was already used |
 | `shield:attack-mode` | |
 
-## Filter detection
-
-[`detectFilters`](configuration.md#detectfilters) does all of this for you. These are for counting on your own pages.
-
-In the browser, bundled into your script:
-
-```js
-import { detectFilterExtensions } from "@astrine-works/abhi/filters";
-
-const found = await detectFilterExtensions(); // ["linewize_connect"]
-```
-
-It resolves to the slugs found, and to `[]` outside desktop Chromium. If your page has a Content Security Policy, it has to allow `connect-src chrome-extension:`. `timeoutMs` (default `1200`) limits each probe.
-
-On the server:
-
-```js
-import { createFilterTracker } from "@astrine-works/abhi/filters";
-
-const tracker = createFilterTracker();
-tracker.record(visitorKey, found, { chromeOs: false });
-tracker.summary();
-```
-
-| | |
-|---|---|
-| `record(key, slugs, { chromeOs })` | counts one browser. Returns `false` if `key` was counted before. Pass `null` as the key if you deduplicate yourself. Unknown slugs are ignored. |
-| `summary()` | `totalScans`, `filteredUsers`, `unfilteredUsers`, `chromeOsUsers`, `catalogSize`, and `items`: every filter with `users`, `percent` and `detectable` |
-| `reset()` | starts again from zero |
-
-`createFilterTracker({ maxVisitors })` sets how many keys it remembers (100,000). The list it probes is `FILTER_EXTENSIONS`: `slug`, `name`, `vendor`, `id`, the `resources` it loads (empty if the filter can't be detected) and `verified`. What a browser reports can be forged, so treat the counts as estimates.
-
 ## Stores
 
 ### Memory
@@ -380,11 +345,10 @@ For your privacy policy:
 | `abhi_pass` cookie | browser | up to `tokenTTL` (6 hours) |
 | `abhi_pass_wait` cookie | browser, only during a flood | 1 minute |
 | `abhi:l`, times of recent checks | browser session storage | until the tab closes |
-| `abhi:f`, when filters were last counted (with `detectFilters`) | browser local storage | until cleared |
 | address, with counters, strikes and bans | store | minutes, up to `banMs` |
 
 The pass holds an expiry date, a tier, and short hashes of the network and user agent.
 
 During a check, the browser reports its user agent, platform, languages, time zone, screen size, graphics card and similar details, and where it put the boxes of the [layout probe](#the-layout-probe). abhi scores that report and then drops it: it's only kept if your `log` keeps it, and the log only gets the reasons. Nothing goes to us or anyone else.
 
-With [`detectFilters`](configuration.md#detectfilters) the report also lists the web filter extensions found. They're added to anonymous totals. With the [`panel`](configuration.md#panel), the last 50 refusals (address, path, user agent) are kept in memory.
+With the [`panel`](configuration.md#panel), the last 50 refusals (address, path, user agent) are kept in memory.

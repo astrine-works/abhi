@@ -178,7 +178,6 @@ nav a:nth-of-type(3){animation-delay:.1s}
 
 const ICONS = {
   overview: "M2.5 2.5h4.5v4.5h-4.5zM9 2.5h4.5v4.5H9zM2.5 9h4.5v4.5h-4.5zM9 9h4.5v4.5H9z",
-  filters: "M2.5 3.5h11L9.5 8.3v4.2l-3 1.2V8.3z",
   activity: "M1.5 8h3l2-5 3 10 2-5h3",
   search: "M7 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM10.4 10.4l3.1 3.1",
   clock: "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 4.8V8l2.2 1.4",
@@ -192,7 +191,7 @@ const ICONS = {
 };
 const icon = (name) => `<svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
 
-const VIEWS = { overview: "Overview", filters: "Web filters", activity: "Activity" };
+const VIEWS = { overview: "Overview", activity: "Activity" };
 
 // `data-k` keys what the live script must keep, move or animate in; `data-n`
 // is a number it counts towards, `data-at` a time it shows the age of.
@@ -252,7 +251,6 @@ export function renderPanel(data, nonce, refresh, query) {
     `<kbd>/</kbd></label><input type="hidden" name="view" value="${view}">${live || !refresh ? "" : `<input type="hidden" name="live" value="0">`}${toggle}${reload("")}</form>`;
   const since = (label) => `<div class="head"><span>${icon("clock")}<span>${label} ${age(data.since, now)}</span></span>${reload(" primary")}</div>`;
 
-  const f = data.filters;
   let body = "";
   if (view === "overview") {
     const t = data.totals;
@@ -262,7 +260,6 @@ export function renderPanel(data, nonce, refresh, query) {
     ];
     const most = Math.max(1, ...counts.map(([, n]) => n));
     const top = Math.max(1, ...data.reasons.map(([, n]) => n));
-    const seen = f ? f.items.filter((i) => i.users).slice(0, 4) : [];
     const [served, refused] = data.series.reduce(([a, b], [c, d]) => [a + c, b + d], [0, 0]);
     const attack = data.attack === null ? "The shield is off. Set <code>shield: true</code> to be warned about floods."
       : data.attack ? "A flood is in progress. New visitors get a harder puzzle." : "No attack in progress.";
@@ -273,39 +270,17 @@ export function renderPanel(data, nonce, refresh, query) {
       section("usage", "Usage", "", since("Up") +
         `<ul class="usage">${counts.map(([k, n]) => `<li>${ring(Math.round((n / most) * 100))}${k}${num(n)}</li>`).join("")}</ul>`) +
       section("alerts", "Alerts", "", empty(attack)) +
-      section("seen", "Web filters", f ? `<a href="${href("filters")}">View all</a>` : "",
-        seen.length
-          ? `<ul class="list">${seen.map((i) => `<li class="row" data-k="${i.slug}"><span class="main plain">${esc(i.name)}</span>${bar(i.percent)}<span class="val">${i.percent}%</span></li>`).join("")}</ul>`
-          : empty(f ? "Filters found in your visitors' browsers will appear here." : "Filter detection is off.")) +
       `</div><div class="col">` +
       section("latest", "Latest activity", `<a href="${href("activity")}">View all</a>`, events(data.recent.slice(0, 5), "Refusals and exceptions will appear here.")) +
       section("reasons", "Top reasons", data.reasons.length ? "<span>events</span>" : "", data.reasons.length
         ? `<ul class="list">${data.reasons.map(([r, n]) => `<li class="row" data-k="${esc(r)}"><span class="main">${esc(r)}</span>${bar(Math.round((n / top) * 100))}<span class="val">${num(n)}</span></li>`).join("")}</ul>`
         : empty("Nothing refused yet.")) +
       `</div></div>`;
-  } else if (view === "activity") {
+  } else {
     const list = data.recent.filter((e) => found(`${e.type} ${e.ip} ${e.path} ${e.ua} ${e.reasons.join(" ")}`.toLowerCase()));
     body = tools() + section("events", "Refusals and exceptions", `<span data-tally>${list.length} of the last ${data.recent.length}</span>`,
       events(list, search ? "Nothing matches your search." : "Refusals and exceptions will appear here.") +
       `<div class="none" hidden>${empty("Nothing matches your search.")}</div>`);
-  } else if (!f) {
-    body = `<div class="card" data-k="nofilters">${empty("Filter detection is off. Set <code>detectFilters: true</code> to count them.")}</div>`;
-  } else {
-    const match = (i) => found(`${i.name} ${i.vendor}`.toLowerCase());
-    const shown = f.items.filter((i) => i.detectable && match(i));
-    const hidden = f.items.filter((i) => !i.detectable);
-    body = tools() + `<div class="cols" data-k="cols"><div class="col">` +
-      section("scans", "Scans", "", since("Counting for") + `<ul class="usage">` +
-        [["Browsers scanned", f.totalScans], ["With a filter", f.filteredUsers], ["None found", f.unfilteredUsers], ["ChromeOS", f.chromeOsUsers]]
-          .map(([k, n]) => `<li>${ring(f.totalScans ? Math.round((n / f.totalScans) * 100) : 0)}${k}${num(n)}</li>`).join("") + `</ul>`) +
-      `<p class="note">Desktop Chromium visitors who passed, once a day per browser. Lower bounds: a filter can go unnoticed.</p>` +
-      `<p class="note">Not detectable from a web page: ${hidden.map((i) => esc(i.name)).join(", ")}.</p>` +
-      `</div><div class="col">` +
-      section("detectable", "Detectable filters", "<span>browsers · share</span>", `<ul class="list">${shown.map((i) =>
-        `<li data-k="${i.slug}" data-s="${esc(`${i.name} ${i.vendor}`.toLowerCase())}"><span class="tile">${esc(i.vendor.slice(0, 2))}</span><div class="main"><p>${esc(i.name)}</p>` +
-        `<p class="sub">${esc(i.vendor)}${i.verified ? "" : " · untested probe"}</p></div>${bar(i.percent)}<span class="val">${num(i.users)} · ${i.percent}%</span></li>`).join("")}</ul>` +
-        `<div class="none"${shown.length ? " hidden" : ""}>${empty("No detectable filter matches your search.")}</div>`) +
-      `</div></div>`;
   }
 
   const brand = `<a class="brand${data.attack ? " alarm" : ""}" href="${href("overview")}" data-k="brand">` +

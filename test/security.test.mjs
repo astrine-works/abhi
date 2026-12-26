@@ -74,6 +74,20 @@ test("an iPad asking for desktop sites isn't taken for a faked Chrome", () => {
   assert.ok(r.score < 30, r.reasons.join(" "));
 });
 
+test("an iPad reporting zero outer size and a different worker platform or GPU isn't blocked", () => {
+  const ua = "Mozilla/5.0 (iPad; CPU OS 26_6_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/159.0.8154.57 Mobile/15E148 Safari/604.1";
+  const sig = {
+    ua, pl: "MacIntel", lang: ["en-US", "en"], tz: "America/New_York", hc: 4, mtp: 5, sc: true,
+    scr: [820, 1180, 820, 1180, 0, 0, 820, 1180, 2, 24], plg: 0, gl: ["Apple Inc.", "Apple GPU"],
+    glp: ["Apple Inc.", "Apple GPU"], auto: [], csp: false, tamp: [], nat: true, rlm: [], rwd: null,
+    chr: false, all: true, eng: "webkit", box: BOXES, fr: false, ptr: [false, false, false],
+    rtt: -1, hl: 2, ref: false, wua: ua, wpl: "iPad", whc: 4, wlang: "en-US,en", wgl: ["Apple GPU"],
+  };
+  const r = signalRisk(sig, { headers: new Headers({ "user-agent": ua }) }, BOXES);
+  assert.equal(r.block, null);
+  assert.ok(r.score < 30, r.reasons.join(" "));
+});
+
 test("Opera's own version number isn't a mismatch with its Chromium one", () => {
   const ua = CHROME + " OPR/117.0.0.0";
   const r = report(ua, { sc: true, uad: { b: ["Opera/117", "Chromium/131", "Not_A Brand/24"], m: false } });

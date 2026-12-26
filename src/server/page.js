@@ -37,6 +37,8 @@ body.out{opacity:0;filter:blur(2px)}
 .m.f{opacity:0}
 .m button{font:inherit;color:var(--fg);background:none;border:0;padding:0;margin-left:6px;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
 .ft{position:fixed;left:0;right:0;bottom:16px;text-align:center;font-size:11px;color:var(--mut);opacity:.75;letter-spacing:.03em;font-variant-numeric:tabular-nums}
+.ft a{color:inherit;text-decoration:none}
+.ft a:hover{text-decoration:underline}
 .ft b{font-weight:600;color:var(--fg);opacity:.8}
 .hp{position:absolute;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:1ms!important;animation-iteration-count:1!important;transition-duration:1ms!important}}
@@ -48,7 +50,7 @@ function shell({ nonce, title, body, brand, id }) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="robots" content="noindex,nofollow,noarchive,nosnippet,noimageindex"><meta name="referrer" content="no-referrer">` +
     `<title>${esc(title)}</title><style nonce="${nonce}">${CSS}</style></head><body>${body}` +
-    (brand ? `<div class="ft"><b>abhi</b> · ${esc(id)}</div>` : "") + `</body></html>`;
+    (brand ? `<div class="ft"><a href="https://github.com/astrine-works/abhi/" target="_blank" rel="noopener noreferrer">protected by <b>abhi</b></a> · ${esc(id)}</div>` : "") + `</body></html>`;
 }
 
 export function renderChallenge({ config, prefix, nonce, version, title, brand, trap, id, host }) {

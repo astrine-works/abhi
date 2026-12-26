@@ -12,6 +12,7 @@
 
 import { SITE_FACTOR, siteOf } from "./flood.js";
 import { clientKey, isPrivateIP } from "./ip.js";
+import { PROTECTION_PRESETS } from "./protection.js";
 
 const DEFAULTS = {
   maxConnections: 5000, // in total. Keep it below the process's open file limit.
@@ -26,7 +27,8 @@ const MAX_LOOK = 32;
 const H2_OPEN = 2;     // http2.constants.NGHTTP2_STREAM_STATE_OPEN
 
 export function harden(server, guard, options = {}) {
-  const opt = { ...DEFAULTS, ...options };
+  const preset = PROTECTION_PRESETS[guard.config.protection] ?? PROTECTION_PRESETS.balanced;
+  const opt = { ...DEFAULTS, ...preset.harden, ...options };
   for (const k of Object.keys(DEFAULTS)) if (!(opt[k] >= 1)) throw new Error(`abhi: harden ${k} must be a number >= 1`);
 
   server.headersTimeout = opt.headersMs;
@@ -36,7 +38,7 @@ export function harden(server, guard, options = {}) {
   const waiting = new Set();     // connections with no request in progress, longest wait first
   const uploads = new Set();     // connections that may still be sending a request body, oldest first
   const stuck = new Set();       // connections that haven't read any of our response in a while
-  const open = new Map();        // client, or IPv6 /48 -> connections
+  const open = new Map();        // client, or IPv4 /24 or IPv6 /48 -> connections
   const bySocket = new WeakMap();
   const handshakes = new Map();  // "ip:port" -> connection, until the TLS socket or HTTP/2 session exists
 

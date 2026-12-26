@@ -15,6 +15,7 @@ import { gunzipSync } from "node:zlib";
 
 import { abhi, classifyUA, memoryStore } from "../src/server/index.js";
 import { harden } from "../src/server/node.js";
+import { createShield } from "../src/server/shield.js";
 import { createScrypt, leadingZeroBits, powInput } from "../src/shared/pow.js";
 import { maskSignals } from "../src/shared/mask.js";
 import { createRangeSet, networkKey, parseIP } from "../src/server/ip.js";
@@ -360,6 +361,15 @@ test("IPv6 clients are limited per /64", async () => {
   assert.equal((await get(g, "/", navHeaders(), "2001:db8:1:3::1")).status, 403);
 });
 
+test("rotating IPv4 addresses inside one /24 doesn't reset the limits", async () => {
+  const g = mk({ rateLimit: { challenges: 2 } });
+  const statuses = [];
+  for (let i = 0; i < 25; i++) statuses.push((await get(g, "/", navHeaders(), `203.0.113.${i + 1}`)).status);
+  assert.equal(statuses[19], 403);
+  assert.equal(statuses[20], 429);
+  assert.equal((await get(g, "/", navHeaders(), "203.0.114.1")).status, 403, "the next /24 is someone else");
+});
+
 test("a honeypot URL from someone else's page can't ban a visitor", async () => {
   const g = mk();
   const attackers = (await (await get(g, "/", navHeaders(), "192.0.2.1")).text()).match(/class="hp" href="([^"]+)"/)[1];
@@ -478,14 +488,14 @@ test("shield: a spike turns on attack mode, which later wears off", async () => 
   const events = [];
   const g = mk({ shield: { attackAt: 2, attackMs: 50, extraBits: 2, attackPassTTL: 60 }, log: (e) => events.push(e.type) });
   assert.equal((await challenge(g, "198.51.100.1")).b, easy.bits[0]);
-  assert.equal((await challenge(g, "198.51.100.2")).b, easy.bits[0]);
-  const hard = await challenge(g, "198.51.100.3");
+  assert.equal((await challenge(g, "198.51.101.1")).b, easy.bits[0]);
+  const hard = await challenge(g, "198.51.102.1");
   assert.equal(hard.b, easy.bits[0] + 2);
   assert.ok(events.includes("attack"));
-  const res = await post(g, "/.abhi/verify", { t: hard.t, n: solveChallenge(hard), g: encode(cleanSignals(hard), hard) }, "198.51.100.3");
+  const res = await post(g, "/.abhi/verify", { t: hard.t, n: solveChallenge(hard), g: encode(cleanSignals(hard), hard) }, "198.51.102.1");
   assert.match(res.headers.get("set-cookie"), /Max-Age=60;/);
   await new Promise((r) => setTimeout(r, 80));
-  assert.equal((await challenge(g, "198.51.100.4")).b, easy.bits[0]);
+  assert.equal((await challenge(g, "198.51.103.1")).b, easy.bits[0]);
 });
 
 test("shield: a few busy addresses can't start attack mode", async () => {
@@ -496,7 +506,7 @@ test("shield: a few busy addresses can't start attack mode", async () => {
     await get(g, "/", navHeaders(), `2001:db8:1:${i.toString(16)}::1`);
   }
   assert.ok(!events.includes("attack"));
-  for (let i = 0; i < 100; i++) for (let j = 0; j < 2; j++) await get(g, "/", navHeaders(), `203.0.113.${i}`);
+  for (let i = 0; i < 100; i++) for (let j = 0; j < 2; j++) await get(g, "/", navHeaders(), `203.0.${i}.1`);
   assert.ok(events.includes("attack"), "many addresses still do");
 });
 
@@ -534,18 +544,27 @@ test("shield: whoever waits with a ticket gets in ahead of a flood", async (t) =
   assert.equal(await visit("198.51.100.2", { cookie }), 503, "tickets expire");
 });
 
+test("shield: attack-mode counting stays bounded for new addresses", async (t) => {
+  t.mock.method(Date, "now", () => 2_000_000_000_000);
+  const store = { get: () => undefined, set: () => {} };
+  const shield = createShield({ attackAt: 100_000, maxNewPerSecond: 1e9 }, store);
+  for (let i = 0; i < 100_000; i++) await shield.arrive(false, `a${i}`);
+  const { started } = await shield.arrive(false, "one-more");
+  assert.equal(started, false);
+});
+
 test("shield: a client that never answers is cut off in attack mode, one that solves isn't", async (t) => {
   t.mock.method(Date, "now", () => 2_000_000_000_000);
   const g = mk({ shield: { attackAt: 1, maxUnsolved: 3 }, clientLimit: false });
   await challenge(g, "198.51.100.1");
-  await challenge(g, "198.51.100.2"); // attack mode from here
-  const deaf = "198.51.100.7";
+  await challenge(g, "198.51.101.1"); // attack mode from here
+  const deaf = "198.51.102.7";
   for (let i = 0; i < 3; i++) assert.equal((await get(g, "/", navHeaders(), deaf)).status, 403);
   const cut = await get(g, "/", navHeaders(), deaf);
   assert.equal(cut.status, 429);
   assert.equal(cut.body, null);
 
-  const honest = "198.51.100.8";
+  const honest = "198.51.103.8";
   for (let i = 0; i < 6; i++) {
     const ch = await challenge(g, honest);
     const res = await post(g, "/.abhi/verify", { t: ch.t, n: solveChallenge(ch), g: encode(cleanSignals(ch), ch) }, honest);
@@ -621,6 +640,16 @@ test("rotating /64s inside one /48 doesn't reset the limits", async () => {
   assert.equal(statuses[19], 403);
   assert.equal(statuses[20], 429);
   assert.equal((await get(g, "/", navHeaders(), "2001:db8:2::1")).status, 403, "the next /48 is someone else");
+});
+
+test("clientLimit: rotating IPv4 addresses inside one /24 doesn't reset the limit", async () => {
+  const g = mk({ clientLimit: 6, shield: { maxNewPerSecond: 1e9 } });
+  const statuses = [];
+  for (let i = 0; i < 10; i++) statuses.push((await get(g, "/", navHeaders(), `203.0.113.${i + 1}`)).status);
+  assert.deepEqual(statuses.slice(0, 8), Array(8).fill(403));
+  assert.equal(statuses[8], 429);
+  assert.ok(g.flooding("203.0.113.99"));
+  assert.equal((await get(g, "/", navHeaders(), "203.0.114.1")).status, 403, "the next /24 is someone else");
 });
 
 test("abhi's own files are compressed and limited per client", async () => {
@@ -751,6 +780,16 @@ test("harden: an IPv6 /48 can't take every slot by rotating /64s", (t) => {
   assert.ok(open("2001:db8:2::1").alive, "the next /48 is someone else");
   alive[0].destroy();
   assert.ok(open("2001:db8:1:ff::1").alive, "a closed connection frees its slot");
+});
+
+test("harden: an IPv4 /24 can't take every slot by rotating addresses", (t) => {
+  t.after(() => server.emit("close"));
+  const { server, open } = fakeServer({ perClient: 2, maxConnections: 100 });
+  const alive = Array.from({ length: 40 }, (_, i) => open(`198.51.100.${i + 1}`)).filter((s) => s.alive);
+  assert.equal(alive.length, 16);
+  assert.ok(open("198.51.101.1").alive, "the next /24 is someone else");
+  alive[0].destroy();
+  assert.ok(open("198.51.100.250").alive, "a closed connection frees its slot");
 });
 
 test("harden: when full, a request that never finishes uploading makes room", (t) => {
@@ -1153,25 +1192,26 @@ test("panel: request data is escaped", async () => {
   assert.doesNotMatch(searched, /<script(?! nonce=)|curl\/8/, "escaped, and rows that don't match are left out");
 });
 
-test("detectFilters: the checking screen reports, the guard counts passes only", async () => {
-  const g = mk({ detectFilters: true });
+test("the checking screen doesn't probe extensions or allow extension origins", async () => {
+  const g = mk();
   const page = await get(g, "/");
-  assert.match(page.headers.get("content-security-policy"), /connect-src 'self' chrome-extension:;/);
-  const cfg = configFrom(await page.text());
-  assert.equal(cfg.x, 1);
-  const send = (c, sig) => post(g, "/.abhi/verify", { t: c.t, n: solveChallenge(c), g: encode({ ...cleanSignals(c), ...sig }, c) });
-  await send(cfg, { ext: ["linewize_connect", "linewize_connect", "made-up"] });
-  await send(await challenge(g), { wd: true, ext: ["gaggle"] }); // a bot
-  await send(await challenge(g), {}); // couldn't probe: not a scan
-  const s = g.filterStats();
-  assert.deepEqual([s.totalScans, s.filteredUsers], [1, 1]);
-  assert.deepEqual(s.items.filter((i) => i.users).map((i) => [i.slug, i.users]), [["linewize_connect", 1]]);
+  assert.match(page.headers.get("content-security-policy"), /connect-src 'self';/);
+  assert.doesNotMatch(page.headers.get("content-security-policy"), /chrome-extension/);
+  assert.equal(configFrom(await page.text()).x, undefined);
+  assert.equal(g.filterStats, undefined);
+  const legacy = mk({ detectFilters: true });
+  assert.equal(configFrom(await (await get(legacy, "/")).text()).x, undefined);
+});
 
-  const off = mk();
-  const plain = await get(off, "/");
-  assert.doesNotMatch(plain.headers.get("content-security-policy"), /chrome-extension/);
-  assert.equal(configFrom(await plain.text()).x, undefined);
-  assert.equal(off.filterStats(), null);
+test("brand: the checking and blocked pages link to abhi, brand: false removes it", async () => {
+  const link = /<a href="https:\/\/github\.com\/astrine-works\/abhi\/" target="_blank" rel="noopener noreferrer">protected by <b>abhi<\/b><\/a>/;
+  const bot = { "user-agent": "curl/8.0", accept: "text/html" };
+  const g = mk();
+  assert.match(await (await get(g, "/")).text(), link);
+  assert.match(await (await get(g, "/", bot)).text(), link);
+  const off = mk({ brand: false });
+  assert.doesNotMatch(await (await get(off, "/")).text(), /protected by|github\.com\/astrine-works/);
+  assert.doesNotMatch(await (await get(off, "/", bot)).text(), /protected by|github\.com\/astrine-works/);
 });
 
 test("report values are trimmed and printable before they reach logs", async () => {
@@ -1251,6 +1291,38 @@ test("an answer is accepted by GET, for a CDN that doesn't deliver POSTs", async
   assert.equal((await widget.json()).ok, true);
 });
 
+test("verify refuses oversized bodies", async () => {
+  const g = mk();
+  const headers = {
+    ...navHeaders(), "content-type": "application/json", origin: ORIGIN,
+    "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty",
+  };
+  const res = await g.fetch(new Request(ORIGIN + "/.abhi/verify", {
+    method: "POST", body: JSON.stringify({ t: "x", pad: "a".repeat(70 * 1024) }), headers,
+  }), { ip: IP });
+  assert.equal(res.status, 400);
+  assert.deepEqual(await res.json(), { ok: false, r: "bad-request" });
+  const viaHeader = await viaGet(g, "/.abhi/verify/big", undefined, { "x-abhi-body": "x".repeat(65 * 1024) });
+  assert.equal(viaHeader.status, 400);
+});
+
+test("node adapter: oversized parsed bodies are refused by verify", async () => {
+  const g = mk();
+  const mw = g.node();
+  const headers = {
+    ...navHeaders(), host: "localhost", "content-type": "application/json", origin: ORIGIN,
+    "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty",
+  };
+  const bodies = ["x".repeat(70 * 1024), new Uint8Array(70 * 1024), { pad: "a".repeat(70 * 1024) }];
+  for (const body of bodies) {
+    const req = { method: "POST", url: "/.abhi/verify", headers, socket: { remoteAddress: IP }, body, complete: true };
+    const res = { req, writeHead(status) { this.status = status; }, end(content) { this.content = content; } };
+    await mw(req, res, (err) => { if (err) throw err; });
+    assert.equal(res.status, 400);
+    assert.equal(res.content, '{"ok":false,"r":"bad-request"}');
+  }
+});
+
 test("a CDN that sends the origin's name as Host doesn't fail verification", async () => {
   const g = mk();
   const cfg = await challenge(g);
@@ -1277,4 +1349,86 @@ test('trustProxy "bunny" binds a pass to the visitor, not to the edge that relay
   assert.equal(res.status, 200);
   const cookie = res.headers.get("set-cookie").split(";")[0];
   assert.equal(await send(from("203.0.113.200", { cookie }), "/page"), null);
+});
+
+test("protection levels scale limits, difficulty, thresholds and passes", async () => {
+  const raw = (opts = {}) => abhi({ secret: SECRET, ...opts });
+  const balanced = raw();
+  assert.equal(balanced.config.protection, "balanced");
+  assert.equal(balanced.config.clientLimit, 6000);
+  assert.equal(balanced.config.passLimit, 1200);
+  assert.deepEqual(balanced.config.rateLimit, { windowMs: 60_000, challenges: 40, verifies: 30 });
+  assert.deepEqual(balanced.config.pow.bits, [8, 10, 11]);
+  assert.deepEqual(balanced.config.thresholds, { stepUp: 30, block: 70 });
+  assert.equal(balanced.config.tokenTTL, 6 * 3600);
+  assert.equal(balanced.config.strikes, 4);
+
+  const relaxed = raw({ protection: "relaxed", pow: { N: 16, r: 1, count: 4 } });
+  assert.equal(relaxed.config.protection, "relaxed");
+  assert.equal(relaxed.config.clientLimit, 24000);
+  assert.equal(relaxed.config.passLimit, 4800);
+  assert.deepEqual(relaxed.config.rateLimit, { windowMs: 60_000, challenges: 160, verifies: 120 });
+  assert.deepEqual(relaxed.config.pow.bits, [7, 9, 10]);
+  assert.deepEqual(relaxed.config.thresholds, { stepUp: 40, block: 85 });
+  assert.equal(relaxed.config.tokenTTL, 12 * 3600);
+  assert.equal(relaxed.config.strikes, 8);
+  assert.equal((await challenge(relaxed)).b, 7);
+
+  const strict = raw({ protection: "strict", pow: { N: 16, r: 1, count: 4 } });
+  assert.equal(strict.config.protection, "strict");
+  assert.equal(strict.config.clientLimit, 3000);
+  assert.equal(strict.config.passLimit, 600);
+  assert.deepEqual(strict.config.rateLimit, { windowMs: 60_000, challenges: 20, verifies: 15 });
+  assert.deepEqual(strict.config.pow.bits, [9, 11, 12]);
+  assert.deepEqual(strict.config.thresholds, { stepUp: 25, block: 60 });
+  assert.equal(strict.config.tokenTTL, 3 * 3600);
+  assert.equal(strict.config.strikes, 3);
+  assert.equal((await challenge(strict)).b, 9);
+
+  assert.throws(() => mk({ protection: "paranoid" }), /protection/);
+  assert.throws(() => mk({ protection: 1 }), /protection/);
+});
+
+test("protection levels scale shield, api and harden defaults, and explicit options win", async (t) => {
+  const relaxed = mk({ protection: "relaxed", shield: true });
+  assert.equal(relaxed.config.shield.attackAt, 3000);
+  assert.equal(relaxed.config.shield.extraBits, 2);
+  assert.equal(relaxed.config.shield.attackPassTTL, 1800);
+  assert.equal(relaxed.config.shield.maxNewPerSecond, 400);
+  assert.equal(relaxed.config.shield.maxUnsolved, 120);
+  assert.equal(relaxed.config.shield.attackMs, 300000);
+
+  const strict = mk({ protection: "strict", shield: { attackAt: 40 } });
+  assert.equal(strict.config.shield.attackAt, 40);
+  assert.equal(strict.config.shield.extraBits, 3);
+  assert.equal(strict.config.shield.attackPassTTL, 600);
+  assert.equal(strict.config.shield.maxNewPerSecond, 50);
+  assert.equal(strict.config.shield.maxUnsolved, 15);
+  assert.equal(mk({ protection: "strict" }).config.shield, undefined);
+
+  const custom = mk({
+    protection: "strict", clientLimit: 777, passLimit: 55, strikes: 9, tokenTTL: 60,
+    rateLimit: { challenges: 5, verifies: 4 }, pow: { ...easy, bits: [1, 2, 3] }, thresholds: { stepUp: 11, block: 22 },
+  });
+  assert.equal(custom.config.clientLimit, 777);
+  assert.equal(custom.config.passLimit, 55);
+  assert.equal(custom.config.strikes, 9);
+  assert.equal(custom.config.tokenTTL, 60);
+  assert.deepEqual(custom.config.rateLimit, { windowMs: 60_000, challenges: 5, verifies: 4 });
+  assert.deepEqual(custom.config.pow.bits, [1, 2, 3]);
+  assert.deepEqual(custom.config.thresholds, { stepUp: 11, block: 22 });
+
+  const apiGuard = mk({ protection: "strict" });
+  const cookie = await passCookie(apiGuard);
+  const call = () => apiGuard.api().fetch(new Request(ORIGIN + "/api/x", { headers: navHeaders({ cookie }) }), { ip: IP });
+  for (let i = 0; i < 30; i++) assert.equal(await call(), null);
+  assert.equal((await call()).status, 429);
+
+  const strictHarden = fakeServer({}, mk({ protection: "strict" }));
+  t.after(() => strictHarden.server.emit("close"));
+  assert.equal(Array.from({ length: 105 }, () => strictHarden.open()).filter((s) => s.alive).length, 100);
+
+  const relaxedHarden = fakeServer({}, mk({ protection: "relaxed" }));
+  t.after(() => relaxedHarden.server.emit("close"));
+  assert.equal(Array.from({ length: 201 }, () => relaxedHarden.open()).filter((s) => s.alive).length, 201);
 });
