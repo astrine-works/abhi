@@ -44,6 +44,9 @@ export const SCORES = {
   "sig:software-gl": 30, "sig:no-screen": 30, "sig:zero-outer-window": 30, "sig:no-languages": 30,
   "sig:viewport-wider-than-screen": 15, "sig:default-800x600": 15, "sig:no-plugins": 15,
   "sig:no-cores": 10, "sig:no-webgl": 10,
+  // Checks that gave no answer. Every browser we know answers them on our page,
+  // so one alone is bad luck, and both together a program without the parts.
+  "sig:no-worker": 20, "sig:csp-unknown": 15,
   "sig:utc-timezone": 8, "sig:zero-rtt": 5, "sig:fresh-tab": 3,
   "sig:human-input": -10,
   "pow:too-fast": 25,
@@ -167,8 +170,11 @@ const MAX_SIGNAL_SIZE = 16 * 1024;
 const short = (v) => String(v).slice(0, 40).replace(/[^\w .:/@$-]/g, "?");
 const names = (list) => list.slice(0, 4).map((v) => short(v)).join(",");
 
-/** `boxes`: where the layout probe's boxes should be. */
-export function signalRisk(sig, ctx, boxes, scores = SCORES) {
+/**
+ * `boxes`: where the layout probe's boxes should be. `ownPage`: the report comes
+ * from the checking page. A form's page can have a policy that stops our checks.
+ */
+export function signalRisk(sig, ctx, boxes, scores = SCORES, ownPage = false) {
   const out = { score: 0, reasons: [], block: null };
   const add = (key, detail) => {
     const n = scores[key], why = detail === undefined ? key : `${key}:${detail}`;
@@ -197,6 +203,8 @@ export function signalRisk(sig, ctx, boxes, scores = SCORES) {
   if (sig.nat === false) add("sig:patched-natives");
   if (sig.rwd === true) add("sig:webdriver-hidden"); // true in a clean realm, hidden in the page
   if (sig.csp === true) add("sig:csp-ignored"); // a web proxy, or CSP switched off
+  else if (ownPage && sig.csp !== false) add("sig:csp-unknown");
+  if (ownPage && !sig.wua) add("sig:no-worker"); // nothing to compare the page's own word with
   if (Array.isArray(sig.rlm) && sig.rlm.length) add("sig:realm-mismatch", names(sig.rlm));
 
   // --- strong: identity inconsistencies -----------------------------------

@@ -52,7 +52,7 @@ const cleanSignals = (cfg) => ({
   scr: [1920, 1080, 1920, 1040, 1920, 1040, 1920, 960, 1, 24], plg: 5, mime: 2,
   gl: ["Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"],
   auto: [], cdp: false, perm: false, tamp: [], nat: true, chr: true, all: true, box: boxesFor(cfg),
-  eng: "blink", fr: false, hl: 2, ref: false, wua: CHROME, wpl: "Win32", whc: 8, wlang: "en-US,en", ev: 3,
+  eng: "blink", fr: false, hl: 2, ref: false, wua: CHROME, wpl: "Win32", whc: 8, wlang: "en-US,en", ev: 3, csp: false,
 });
 
 const b64u = (b) => Buffer.from(b).toString("base64url");
@@ -393,7 +393,9 @@ test("an expired challenge is renewed only for its own client, at current risk",
   const same = await post(g, "/.abhi/verify", body);
   assert.equal(same.status, 410);
   assert.ok((await same.json()).retry);
-  const risky = await (await post(g, "/.abhi/verify", body, IP, { "accept-language": "" })).json();
+  assert.equal((await post(g, "/.abhi/verify", body)).status, 409, "once");
+  const another = { ...body, t: (await challenge(g)).t };
+  const risky = await (await post(g, "/.abhi/verify", another, IP, { "accept-language": "" })).json();
   assert.ok(risky.retry.b > cfg.b, "a worse-looking client gets a harder renewal");
 });
 

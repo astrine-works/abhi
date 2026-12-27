@@ -80,7 +80,7 @@ Checks a token from the [form widget](#the-form-widget). Resolves to:
 
 ### `guard.isVerified(request, info)`
 
-Resolves to `true` if the request carries a valid pass and its client isn't banned, by hand. A ban for strikes or the trap link doesn't cancel a pass. Takes a `Request`, or Node's `req`. Counts nothing and answers nothing. Use it for WebSockets, which skip middleware ([recipe](guide.md#websockets)).
+Resolves to `true` if the request carries a valid pass, isn't from a blocked network or bot, and its client isn't banned by hand. A ban for strikes or the trap link doesn't cancel a pass. Takes a `Request`, or Node's `req`. Counts nothing and answers nothing. Use it for WebSockets, which skip middleware ([recipe](guide.md#websockets)).
 
 ### Others
 
@@ -259,6 +259,8 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | `sig:tampered-language:…` | 20 | only the language settings were patched |
 | `sig:uadata-mobile-mismatch`, `sig:no-uadata`, `sig:mobile-without-touch` | 20 | |
 | `sig:viewport-wider-than-screen`, `sig:default-800x600`, `sig:no-plugins` | 15 | |
+| `sig:no-worker` | 20 | checking page only: no answer from a web worker, so nothing to compare the page's report with |
+| `sig:csp-unknown` | 15 | checking page only: couldn't tell whether a Content Security Policy is enforced |
 | `sig:no-cores`, `sig:no-webgl` | 10 | |
 | `sig:utc-timezone`, `sig:zero-rtt`, `sig:fresh-tab` | 8, 5, 3 | |
 | `sig:human-input` | −10 | the mouse, keyboard or touchscreen was used |

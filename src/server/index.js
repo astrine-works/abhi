@@ -56,6 +56,8 @@ const MAX_BODY = 64 * 1024;
 const BODY_MS = 10_000; // to send an answer
 const MAX_COOKIES = 8; // of one name to look at
 const STORE_MS = 2000; // for a shared store to answer
+const RENEW_MS = 10 * 60_000; // after it expired, how long a challenge can be swapped for a new one
+const SKEW_MS = 60_000; // that the clocks of servers sharing a store may differ
 const REFUSED_WEIGHT = 6; // towards clientLimit. Browsers rarely get refused, floods always do.
 // ".." next to an encoded slash: a parser leaves it alone, but a proxy or file server may decode and resolve it.
 const HIDDEN_DOTS = /(?:%2f|%5c)(?:\.|%2e){2}(?=$|\/|%2f|%5c)|\/(?:\.|%2e){2}(?:%2f|%5c)/i;
@@ -333,18 +335,14 @@ export function abhi(input = {}) {
     });
   }
 
-  // Routers and proxies decode "%6D" and merge "//" before they match, so an
-  // exemption has to hold for the plain spelling of a path too.
+  // An exemption has to hold however the app reads the path.
   async function exemptPlainly(ctx) {
-    const path = ctx.url.pathname;
-    const plain = path.replace(/%([0-9a-f]{2})/gi, (escaped, hex) => {
-      const c = String.fromCharCode(parseInt(hex, 16));
-      return /[\w.~-]/.test(c) ? c : escaped;
-    }).replace(/\/{2,}/g, "/");
-    if (plain === path) return true;
-    const url = new URL(ctx.url);
-    url.pathname = plain;
-    return !(await cfg.protect({ ...ctx, url }));
+    for (const path of otherReadings(ctx.url.pathname)) {
+      const url = new URL(ctx.url);
+      url.pathname = path;
+      if (await cfg.protect({ ...ctx, url })) return false;
+    }
+    return true;
   }
 
   // ------------------------------------------------------------ endpoints
@@ -430,7 +428,7 @@ export function abhi(input = {}) {
     const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "block" || risk.verdict === "verify") return fail(ctx, 403, "blocked", risk.reasons);
     ch.sr = Math.max(ch.sr, risk.score);
-    if (ch.e < t0) return renew(ctx, key, ch);
+    if (ch.e < t0) return renew(ctx, key, ch, t0);
     // From another release, while instances are being updated. The page reloads.
     if (ch.v !== ASSET_VERSION) return fail(ctx, 403, "binding");
     // Before the challenge is spent: the browser sends the same answer again.
@@ -444,14 +442,14 @@ export function abhi(input = {}) {
   }
 
   async function prove(ctx, key, ch, body, t0) {
-    if (!(await store.add(`sp:${ch.id}`, Math.max(1000, ch.e - t0 + 1000)))) return fail(ctx, 409, "replay");
+    if (!(await store.add(`sp:${ch.id}`, ch.e - t0 + SKEW_MS))) return fail(ctx, 409, "replay");
 
     // Environment report.
     const sig = decodeSignals(body.g, unb64u(ch.s));
     const { boxes } = createProbe(await probeSeed(key, ch.id));
     let srisk;
     try {
-      srisk = signalRisk(sig, ctx, boxes, cfg.scores);
+      srisk = signalRisk(sig, ctx, boxes, cfg.scores, ch.k === "gate");
     } catch {
       // The report is attacker-authored: wrong-typed fields must not be a 500.
       return fail(ctx, 403, "blocked", ["sig:malformed"], true, undefined, "env");
@@ -520,8 +518,16 @@ export function abhi(input = {}) {
   }
 
   // A stale challenge earns a fresh look, not a free renewal of its old score.
-  async function renew(ctx, key, ch) {
+  // It works once and not for long, and waits in line like any newcomer: else
+  // one old challenge would be an endless supply of new ones during a flood.
+  async function renew(ctx, key, ch, t0) {
+    if (ch.e + RENEW_MS < t0) return fail(ctx, 403, "binding"); // the page reloads
+    const waited = !!shield && (await hasWaited(ctx, key));
+    if (shield?.full(waited)) return shedding(ctx, key, waited);
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
+    const wait = await shedding(ctx, key, waited);
+    if (wait) return wait;
+    if (!(await store.add(`sp:${ch.id}`, ch.e + RENEW_MS - t0 + SKEW_MS))) return fail(ctx, 409, "replay");
     const next = await issueChallenge(key, ctx, Math.max(ch.tier, tierFor(ch.sr)), ch.sr, ch.su, ch.k);
     return json(410, { ok: false, r: "expired", retry: next.client });
   }
@@ -699,8 +705,9 @@ export function abhi(input = {}) {
 
   function makeCtx(base) {
     const h = base.headers;
-    const proto = cfg.trustProxy ? (h.get("x-forwarded-proto") || "").split(",")[0].trim() : "";
-    const https = base.url.protocol === "https:" || proto === "https";
+    // Any entry will do. The first may be the client's own, and calling itself
+    // plain HTTP would get it out of the header checks that need HTTPS.
+    const https = base.url.protocol === "https:" || (!!cfg.trustProxy && /\bhttps\b/i.test(h.get("x-forwarded-proto") || ""));
     const secure = https || /^(?:localhost|127\.0\.0\.1|\[::1\])$/.test(base.url.hostname) || base.url.hostname.endsWith(".localhost");
     const dest = h.get("sec-fetch-dest");
     const accept = h.get("accept") || "";
@@ -811,7 +818,8 @@ export function abhi(input = {}) {
       const key = await keyP;
       const ctx = contextOf(request, info);
       const pass = await passId(key, ctx);
-      return !!pass && !(await banned(ctx, pass));
+      // A network or bot blocked since then loses its pass here as well.
+      return !!pass && requestRisk(ctx, rcfg).verdict !== "block" && !(await banned(ctx, pass));
     },
   };
 
@@ -878,7 +886,7 @@ function validate(cfg) {
   if (!PROTECTION_LEVELS.includes(cfg.protection)) throw new Error(`abhi: protection must be one of ${PROTECTION_LEVELS.join(", ")}`);
   if (!/^\/[^?#]*[^?#/]\/*$/.test(cfg.prefix)) throw new Error('abhi: prefix must be a path such as "/.abhi"');
   if (cfg.secret !== undefined && String(cfg.secret).length < 16) throw new Error("abhi: secret must be at least 16 characters");
-  if (!(cfg.passLimit === false || cfg.passLimit >= 0)) throw new Error("abhi: passLimit must be a number of requests per minute, or false");
+  if (!(cfg.passLimit === false || cfg.passLimit >= 1)) throw new Error("abhi: passLimit must be a number of requests per minute, or false");
   if (!(cfg.clientLimit === false || cfg.clientLimit >= 1)) throw new Error("abhi: clientLimit must be a number of requests per minute, or false");
   // "false" from an environment variable is truthy, and would let anyone write their own address.
   const t = cfg.trustProxy;
@@ -895,9 +903,27 @@ function validate(cfg) {
   for (const [k, v] of Object.entries(cfg.scores)) if (v !== "block" && !Number.isFinite(v)) throw new Error(`abhi: scores["${k}"] must be a number or "block"`);
   for (const [k, v] of Object.entries(cfg.bots)) if (!BOT_ACTIONS.includes(v)) throw new Error(`abhi: bots.${k} must be one of ${BOT_ACTIONS.join(", ")}`);
   for (const [k, v] of Object.entries(cfg.networks)) if (!NETWORK_ACTIONS.includes(v)) throw new Error(`abhi: networks.${k} must be one of ${NETWORK_ACTIONS.join(", ")}`);
+  if (!(cfg.rateLimit.windowMs >= 1)) throw new Error("abhi: rateLimit.windowMs must be a number >= 1"); // counters that expire at once limit nothing
   // NaN compares false to everything: a threshold of NaN never blocks.
   const numbers = { ...cfg.thresholds, strikes: cfg.strikes, banMs: cfg.banMs, tokenTTL: cfg.tokenTTL, ...cfg.rateLimit };
   for (const [k, v] of Object.entries(numbers)) if (!(typeof v === "number" && v >= 0)) throw new Error(`abhi: ${k} must be a number >= 0`);
+}
+
+// What else a path can mean to the app or a proxy. Routers decode "%6D" and
+// merge "//" before they match, file servers decode "%2F" and the rest as well,
+// and `new URL(req.url, base)` takes "//x/api" for "/api" on a host named x.
+function otherReadings(path) {
+  if (!path.includes("%") && !path.includes("//")) return [];
+  const decode = (from, plain) => from.replace(/%([0-7][0-9a-f])/gi, (escaped, hex) => {
+    const c = String.fromCharCode(parseInt(hex, 16));
+    return plain.test(c) ? c : escaped;
+  }).replace(/[\\/]{2,}/g, "/");
+  const found = new Set();
+  for (const from of path.startsWith("//") ? [path, path.replace(/^\/+[^/]*/, "") || "/"] : [path]) {
+    found.add(from).add(decode(from, /[\w.~-]/)).add(decode(from, /[^%\x00-\x1f\x7f]/));
+  }
+  found.delete(path);
+  return found;
 }
 
 function buildRanges(user = {}) {

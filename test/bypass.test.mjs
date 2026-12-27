@@ -36,7 +36,7 @@ function forge(c, extra) {
   const sig = Buffer.from(JSON.stringify({
     ua: UA, pl: "Win32", lang: ["en-US", "en"], tz: "Europe/Paris", hc: 8, sc: true, uad: { b: ["Chromium/131"], m: false },
     scr: [1920, 1080, 1920, 1040, 1920, 1040, 1920, 960], plg: 5, gl: ["Google Inc.", "ANGLE (NVIDIA)"], chr: true, all: true, nat: true,
-    eng: "blink", hl: 2, ev: 3, lay: c.lw + 2 * c.lp + 2, ...extra,
+    eng: "blink", hl: 2, ev: 3, wua: UA, csp: false, ...extra,
   }));
   for (let o = 0; o < sig.length; o += 32) {
     const counter = Buffer.alloc(4);
@@ -219,6 +219,97 @@ test("trustProxy set too high doesn't make every visitor the proxy", async () =>
     await g.fetch(new Request(ORIGIN, { headers: { ...BROWSER, "x-forwarded-for": header } }), { remoteAddress: "127.0.0.1" });
     assert.deepEqual(seen, [ip], `${header} with ${hops}`);
   }
+});
+
+test("protect: a path the app reads differently than we do is still guarded", async () => {
+  const g = mk({ protect: (ctx) => /^\/(?:members|@staff)\//.test(ctx.url.pathname) });
+  const curl = { "user-agent": "curl/8" };
+  const guarded = [
+    "/members%2Fx", "/members%2fx", "/members%5Cx", "/%2Fmembers%2Fx", "/%6Dembers%2Fx", // file servers
+    "/%40staff/x", "/%40staff%2Fx",
+    "//h/members/x", "///h/members/x", "//h//members/x", "//h/%6Dembers/x", "//h/members%2Fx", // new URL(req.url, base)
+  ];
+  for (const path of guarded) assert.equal((await send(g, path, curl))?.status, 403, path);
+  for (const path of ["/", "/blog/a%2Fb", "//cdn/x", "/caf%C3%A9", "/100%25", "/%FF", "/a%3Fb%23c", "/%2Fblog"]) assert.equal(await send(g, path, curl), null, path);
+  // Node hands us the raw target, which is what the app sees too.
+  const passes = (url) => new Promise((resolve) => {
+    const req = { method: "GET", url, headers: { host: "site.test", ...curl }, socket: { remoteAddress: "203.0.113.9" }, complete: true };
+    g.node()(req, { req, writeHead() {}, end: () => resolve(false) }, () => resolve(true));
+  });
+  assert.equal(await passes("//h/members/x"), false);
+  assert.equal(await passes("/members%2Fx"), false);
+  assert.equal(await passes("/open"), true);
+});
+
+test("an old challenge isn't an endless supply of new ones, nor a way past the waiting line", async (t) => {
+  let now = 2_000_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const g = mk({ shield: { maxNewPerSecond: 1 } });
+  const late = async (c) => send(g, "/.abhi/verify", API, { t: c.t, n: [], g: "" });
+  const a = await page(g);
+  now += 1000;
+  const b = await page(g);
+  now += 301_000;
+  await send(g, "/", BROWSER, null, "198.51.100.1"); // this second's only place
+  const shed = await late(a);
+  assert.equal(shed.status, 503);
+  now += 6000;
+  const cookie = shed.headers.get("set-cookie").split(";")[0];
+  await send(g, "/", BROWSER, null, "198.51.100.1");
+  assert.equal((await send(g, "/.abhi/verify", { ...API, cookie }, { t: a.t, n: [], g: "" })).status, 410, "whoever waited gets one, with the same answer");
+  now += 1000;
+  assert.equal((await late(a)).status, 409, "once");
+  now += 600_000;
+  const old = await late(b);
+  assert.equal(old.status, 403);
+  assert.equal((await old.json()).r, "binding", "too old: the page reloads");
+});
+
+test("a spent challenge stays spent on a server whose clock runs behind", async (t) => {
+  let now = 2_000_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const seen = [], store = { get: async () => undefined, set: async () => {}, incr: async () => 1, add: async (key, ttl) => { seen.push([key, ttl]); return true; } };
+  const g = mk({ store }), c = await page(g);
+  now += 299_000;
+  await send(g, "/.abhi/verify", API, forge(c, { box: right(c) }));
+  const [[key, ttl]] = seen;
+  assert.equal(key, `sp:${idOf(c)}`);
+  assert.ok(ttl >= 1000 + 30_000, `kept for ${ttl} ms`);
+});
+
+test("claiming plain HTTP in X-Forwarded-Proto doesn't switch off the HTTPS header checks", async () => {
+  const seen = [], g = mk({ trustProxy: 1, log: (e) => seen.push(e.reasons) });
+  const headers = { "user-agent": UA, accept: "text/html", "accept-language": "en", "accept-encoding": "gzip", "x-forwarded-for": IP };
+  for (const proto of ["https", "http, https", "http"]) await g.fetch(new Request("http://site.test/", { headers: { ...headers, "x-forwarded-proto": proto } }));
+  const missing = ["hdr:no-fetch-metadata", "hdr:no-client-hints"];
+  assert.deepEqual(seen, [missing, missing, []]);
+});
+
+test("a browser that can't answer two of the checks gets a harder puzzle", async () => {
+  const g = mk(), attempt = async (extra) => {
+    const c = await page(g);
+    return (await send(g, "/.abhi/verify", API, forge(c, { box: right(c), ev: 0, ...extra }))).json();
+  };
+  assert.equal((await attempt({ csp: null })).ok, true, "a slow device");
+  assert.equal((await attempt({ wua: undefined })).ok, true, "workers switched off");
+  assert.ok((await attempt({ csp: null, wua: undefined })).retry, "jsdom has neither");
+  const { challenge } = await (await send(g, "/.abhi/challenge", API, {})).json();
+  const form = await send(g, "/.abhi/verify", API, forge(challenge, { box: right(challenge), ev: 0, csp: null, wua: undefined }));
+  assert.equal((await form.json()).ok, true, "a form's page may have a policy against both");
+});
+
+test("isVerified: a network blocked after it got a pass is out, as it is for pages", async () => {
+  const cookie = await passed(mk());
+  const g = mk({ ranges: { block: ["203.0.113.0/24"] } }), socket = { ...BROWSER, cookie, upgrade: "websocket" };
+  assert.equal((await send(g, "/", socket)).status, 403);
+  assert.equal(await g.isVerified(new Request(`${ORIGIN}/ws`, { headers: socket }), { ip: IP }), false);
+  assert.equal(await mk().isVerified(new Request(`${ORIGIN}/ws`, { headers: socket }), { ip: IP }), true);
+});
+
+test("a limit of 0 is refused instead of meaning no limit", () => {
+  assert.throws(() => mk({ passLimit: 0 }), /passLimit/);
+  assert.throws(() => mk({ rateLimit: { windowMs: 0 } }), /windowMs/);
+  mk({ passLimit: false });
 });
 
 test("scores: findings can be made to block, or be ignored", async () => {

@@ -5,7 +5,8 @@
 //     <abhi-widget></abhi-widget>   <!-- adds <input type=hidden name="abhi-token"> -->
 //   </form>
 //
-// Server side: `await guard.validate(form.get("abhi-token"))` -> { ok }.
+// Server side: `await guard.validate(form.get("abhi-token"), request, { ip })` -> { ok }.
+// Without the request, a token solved by anyone, anywhere, is accepted.
 // Attributes: prefix (default "/.abhi"), name (input name), auto (solve on load).
 // Events: "abhi:solve" (detail.token), "abhi:expired", "abhi:error".
 import { maskSignals } from "../shared/mask.js";

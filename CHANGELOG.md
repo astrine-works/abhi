@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.1
+
+- **Security:** `protect` exemptions could be used to reach guarded pages, if the app reads a path differently than abhi: `/members%2Fx` with a static file server, `/%40staff/x`, and `//x/members/` in servers that use `new URL(req.url, …)`. A path is now only exempt if every one of those readings is. If something you exempted is called with a double slash at the start (`//webhooks/…`), fix its URL
+- **Security:** an expired puzzle could be swapped for new ones without end, past the shield's waiting line. It now works once, within 10 minutes, and waits in line
+- **Security:** `guard.isVerified()` (WebSockets) ignored `ranges.block` and blocked bots for visitors who already had a pass
+- **Security:** behind a proxy that adds to `X-Forwarded-Proto` instead of replacing it, a client could claim plain HTTP and skip two header checks
+- **Security:** `passLimit: 0` and `rateLimit.windowMs: 0` meant no limit at all. Both now throw. Use `passLimit: false` to turn that one off
+- With a shared store, a used puzzle can no longer be used again on a server whose clock runs up to a minute behind
+- The checking page now counts checks that gave no answer: `sig:no-worker` (20 points) and `sig:csp-unknown` (15)
+
 ## 0.8.0
 
 - New `protection` option: `"relaxed"`, `"balanced"` (default) or `"strict"` scales rate limits, puzzle difficulty, score thresholds, pass lifetime, strikes, `shield` defaults, `harden()` defaults and `guard.api()` default limits. Explicit options still override any preset value

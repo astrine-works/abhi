@@ -112,7 +112,7 @@ It gets the [context object](reference.md#the-context-object), may be async, and
 
 - Match with a trailing slash (`/webhooks/`). `startsWith("/web")` would also open `/web-admin`.
 - Express and some other routers ignore case. When you list what to guard, compare in lower case: `ctx.url.pathname.toLowerCase().startsWith("/admin/")`.
-- A path spelled with `//` or needless escapes (`/%61dmin`) is guarded if its plain spelling would be.
+- A path spelled with `//` or escapes (`/%61dmin`, `/admin%2Fx`) is guarded if its plain spelling would be. So is `//x/admin`, which some servers take for `/admin` on a host named `x`.
 - To guard only part of a site, return `true` for that part: `(ctx) => ctx.url.pathname.toLowerCase().startsWith("/admin/")`.
 - On Node, a path the URL parser had to clean up (`/webhooks/../admin`) is always guarded. So is, everywhere, one that hides `..` behind an encoded slash (`/webhooks/..%2Fadmin`).
 - Never exempt by a header the client controls, such as `user-agent`.
@@ -131,7 +131,7 @@ Where abhi reads the visitor's address. Getting this wrong is the most common se
 
 - The address is counted from the right of `X-Forwarded-For`, because only the entries your own proxies added are true.
 - If `X-Forwarded-For` is missing, `X-Real-IP` is used, then the connection's own address.
-- When set, `X-Forwarded-Proto: https` is believed too, which is what puts `Secure` on the cookies.
+- When set, an `https` in `X-Forwarded-Proto` is believed too, which is what puts `Secure` on the cookies.
 - Only set it if visitors can't reach your server except through the proxy. Otherwise anyone can write their own address.
 - With `guard.fetch(request, { ip })`, the `ip` you pass always wins.
 
@@ -353,7 +353,7 @@ abhi({
 
 ### `challengeTTL`
 
-Seconds until a puzzle expires. A visitor whose puzzle expired (a laptop that went to sleep, say) gets a new one automatically.
+Seconds until a puzzle expires. A visitor whose puzzle expired (a laptop that went to sleep, say) gets a new one automatically. An expired puzzle can be swapped once, within 10 minutes. After that the checking page reloads.
 
 ## Limits
 
