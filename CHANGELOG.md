@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The layout probe now includes transformed boxes, flex gaps and additional flex sizing/distribution cases, making a hand-written CSS imitation harder. It requires flex gap: Safari before 14.1 and iOS before 14.5 may be blocked.
+
 ## 0.9.0
 
 - New `branding` option: your logo, name and accent color on the checking and built-in blocked pages, keeping the abhi footer. The form widget takes the color

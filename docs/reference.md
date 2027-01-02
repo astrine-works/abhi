@@ -277,7 +277,7 @@ Each challenge holds about 20 nested boxes with random CSS: flexbox, grid, float
 
 HTTP clients and jsdom can't answer. It isn't proof of a browser: a program with its own CSS engine for these rules passes, and so does an automated browser.
 
-Checked in Chrome 87 and 150, Firefox 78 and 161, and WebKitGTK, at several zoom levels. Older browsers may be blocked. If a real visitor is, look for `sig:layout` in your [log](configuration.md#log).
+Measured here in Chrome for Testing 151.0.7922.34 and Firefox 162.0.1 at several zoom levels; WebKitGTK 2.54.3 was tested in PR review. Flex gap is required (Safari 14.1+, iOS 14.5+). Older browsers may be blocked. Real Safari was not tested. If a real visitor is, look for `sig:layout` in your [log](configuration.md#log).
 
 ### Everything else
 
