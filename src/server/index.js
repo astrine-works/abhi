@@ -29,7 +29,7 @@ import {
   b64u, constantTimeEqual, hmac, importHmacKey, open, randomBytes, randomInt, scrypt, seal, sha256, unb64u,
 } from "./crypto.js";
 import { clientKey, createRangeSet, isPrivateIP, networkKey, parseIP } from "./ip.js";
-import { renderChallenge } from "./page.js";
+import { createBranding, renderChallenge } from "./page.js";
 import { createProbe } from "./probe.js";
 import { createBlocked } from "./blocked.js";
 import { createShield, SHIELD_DEFAULTS } from "./shield.js";
@@ -117,6 +117,7 @@ export function abhi(input = {}) {
   if (options.allowSearchEngines ?? DEFAULTS.allowSearchEngines) cfg.bots.search = "verify";
   Object.assign(cfg.bots, defined(options.bots));
   validate(cfg);
+  const branding = createBranding(cfg.branding);
 
   let secret = options.secret;
   if (!secret) {
@@ -129,7 +130,7 @@ export function abhi(input = {}) {
   const ranges = buildRanges(cfg.ranges);
   const log = typeof cfg.log === "function" ? cfg.log : null;
   const rcfg = { bots: cfg.bots, networks: cfg.networks, scores: cfg.scores, ranges };
-  const blocked = createBlocked(cfg.blocked, prefix, cfg.brand);
+  const blocked = createBlocked(cfg.blocked, prefix, cfg.brand, branding);
   const shield = createShield(cfg.shield, store);
   const isCrawler = createCrawlerCheck(store);
   const requests = cfg.clientLimit ? createClientLimit(cfg.clientLimit) : null;
@@ -212,12 +213,14 @@ export function abhi(input = {}) {
 
   // Count a visitor without a pass towards the site-wide shield. Resolves to
   // the answer for those who have to wait, else null.
-  async function shedding(ctx, key, waited) {
+  // `full`: shield.full() has refused already. A new second may have started
+  // since, and arrive() must not turn that refusal into "let through".
+  async function shedding(ctx, key, waited, full) {
     if (!shield) return null;
     const now = Date.now();
     const { shed, started } = await shield.arrive(waited, isPrivateIP(ctx.ip) ? null : ctx.site || ctx.client);
     if (started) emit("attack", ctx, { reasons: ["shield:attack-mode"] });
-    if (!shed) return null;
+    if (!shed && !full) return null;
     // Jitter keeps the retries from arriving all at once.
     const secs = randomInt(2, 5);
     const next = await seal(key, "que", { c: ctx.client, from: now + secs * 1000 - 500, to: now + 60_000 });
@@ -248,6 +251,7 @@ export function abhi(input = {}) {
     // app than it reads here, so it never qualifies for an exemption.
     if (!ctx.rewritten && !HIDDEN_DOTS.test(path)) {
       if (blocked.exemptPath && path === blocked.exemptPath) return null;
+      if (path === branding.exemptPath && (ctx.method === "GET" || ctx.method === "HEAD")) return null;
       if (cfg.protect && !(await cfg.protect(ctx)) && (await exemptPlainly(ctx))) return null;
     }
 
@@ -272,7 +276,7 @@ export function abhi(input = {}) {
       return dropped(429, 60);
     }
     const waited = newcomer && !!shield && (await hasWaited(ctx, key));
-    if (newcomer && shield?.full(waited)) return shedding(ctx, key, waited);
+    if (newcomer && shield?.full(waited)) return shedding(ctx, key, waited, true);
 
     const script = risk.verdict === "challenge" && !pass && !ctx.navigation;
     if (!(script && shield?.scriptsFlooding()) && await banned(ctx, pass)) {
@@ -326,12 +330,12 @@ export function abhi(input = {}) {
     emit("challenge", ctx, { reasons: risk.reasons, score: risk.score, tier });
     const nonce = b64u(randomBytes(16));
     const html = renderChallenge({
-      config: ch.client, prefix, nonce, version: ASSET_VERSION, title: cfg.title, brand: cfg.brand,
+      config: ch.client, prefix, nonce, version: ASSET_VERSION, title: cfg.title, brand: cfg.brand, branding,
       trap: `${prefix}/h/${await trapId(key, ctx)}`, id: ch.id, host: ctx.url.host,
     });
     return new Reply(ctx.method === "HEAD" ? null : html, {
       status: cfg.status,
-      headers: pageHeaders(nonce),
+      headers: pageHeaders(nonce, branding.imgSrc),
     });
   }
 
@@ -396,13 +400,14 @@ export function abhi(input = {}) {
     const risk = requestRisk(ctx, rcfg);
     if (risk.verdict === "block" || risk.verdict === "verify") return json(403, { ok: false, r: "blocked" });
     const waited = !!shield && (await hasWaited(ctx, key));
-    if (shield?.full(waited)) return shedding(ctx, key, waited);
+    if (shield?.full(waited)) return shedding(ctx, key, waited, true);
     if (await banned(ctx)) return json(403, { ok: false, r: "banned" });
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
     const wait = await shedding(ctx, key, waited);
     if (wait) return wait;
     const ch = await issueChallenge(key, ctx, tierFor(risk.score), risk.score, 0, "widget");
-    return json(200, { ok: true, challenge: ch.client }, { "cache-control": "no-store" });
+    // `theme`: the widget has no page of ours to take its colour from.
+    return json(200, { ok: true, challenge: ch.client, ...(branding.theme && { theme: branding.theme }) }, { "cache-control": "no-store" });
   }
 
   async function verify(ctx, key) {
@@ -523,7 +528,7 @@ export function abhi(input = {}) {
   async function renew(ctx, key, ch, t0) {
     if (ch.e + RENEW_MS < t0) return fail(ctx, 403, "binding"); // the page reloads
     const waited = !!shield && (await hasWaited(ctx, key));
-    if (shield?.full(waited)) return shedding(ctx, key, waited);
+    if (shield?.full(waited)) return shedding(ctx, key, waited, true);
     if (await overLimit(ctx, "rc", cfg.rateLimit.challenges)) return tooMany();
     const wait = await shedding(ctx, key, waited);
     if (wait) return wait;
@@ -677,8 +682,12 @@ export function abhi(input = {}) {
   const requestIP = (request, info = {}) => info.ip || clientIP(request.headers, info.remoteAddress, cfg.trustProxy);
 
   function fromRequest(request, info) {
+    // Bun and Deno can hand over the target as it was sent, dot segments and
+    // all, and routers read it that way.
+    const url = new URL(request.url);
     return makeCtx({
-      method: request.method, url: new URL(request.url), headers: request.headers, ip: requestIP(request, info),
+      method: request.method, url, headers: request.headers, ip: requestIP(request, info),
+      rewritten: isRewritten(url, pathAndQuery(request.url)),
       readBody: (max) => readCapped(request, max),
     });
   }
@@ -837,13 +846,11 @@ export function abhi(input = {}) {
     const host = headers.get("host") || req.headers[":authority"] || "localhost";
     // Concatenate, don't resolve: "//x/api" must stay a path (not become host
     // "x"), and a junk Host header must not throw.
-    const target = (req.originalUrl || req.url || "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
-    const raw = target.startsWith("/") ? target : `/${target}`;
+    const raw = pathAndQuery(req.originalUrl || req.url || "/");
     const url = new URL(`${tls ? "https" : "http"}://localhost${raw}`);
     url.host = host;
-    const rewritten = url.pathname !== raw.split(/[?#]/, 1)[0];
     return makeCtx({
-      method: req.method, url, headers, ip: nodeIP(req), rewritten,
+      method: req.method, url, headers, ip: nodeIP(req), rewritten: isRewritten(url, raw),
       readBody: (max) => new Promise((resolve, reject) => {
         if (typeof req.body === "string") return req.body.length > max ? reject(new Error("too large")) : resolve(req.body);
         if (req.body instanceof Uint8Array) {
@@ -873,6 +880,15 @@ export function abhi(input = {}) {
 }
 
 // -------------------------------------------------------------------------
+
+// A request target without its scheme and host, otherwise as it was sent.
+function pathAndQuery(target) {
+  const rest = target.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
+  return rest.startsWith("/") ? rest : `/${rest}`;
+}
+
+// Did the URL parser change the path the app will route on?
+const isRewritten = (url, raw) => url.pathname !== raw.split(/[?#]/, 1)[0];
 
 function validate(cfg) {
   const { N, r, count, bits } = cfg.pow;
@@ -904,6 +920,8 @@ function validate(cfg) {
   for (const [k, v] of Object.entries(cfg.bots)) if (!BOT_ACTIONS.includes(v)) throw new Error(`abhi: bots.${k} must be one of ${BOT_ACTIONS.join(", ")}`);
   for (const [k, v] of Object.entries(cfg.networks)) if (!NETWORK_ACTIONS.includes(v)) throw new Error(`abhi: networks.${k} must be one of ${NETWORK_ACTIONS.join(", ")}`);
   if (!(cfg.rateLimit.windowMs >= 1)) throw new Error("abhi: rateLimit.windowMs must be a number >= 1"); // counters that expire at once limit nothing
+  // "5m" or 0 would hand out puzzles that have expired already, and visitors would loop.
+  if (!(Number.isFinite(cfg.challengeTTL) && cfg.challengeTTL >= 1)) throw new Error("abhi: challengeTTL must be a number of seconds >= 1");
   // NaN compares false to everything: a threshold of NaN never blocks.
   const numbers = { ...cfg.thresholds, strikes: cfg.strikes, banMs: cfg.banMs, tokenTTL: cfg.tokenTTL, ...cfg.rateLimit };
   for (const [k, v] of Object.entries(numbers)) if (!(typeof v === "number" && v >= 0)) throw new Error(`abhi: ${k} must be a number >= 0`);
@@ -1040,7 +1058,7 @@ async function asset(code, ctx) {
   });
 }
 
-function pageHeaders(nonce) {
+function pageHeaders(nonce, imgSrc) {
   return {
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store, max-age=0",
@@ -1051,7 +1069,7 @@ function pageHeaders(nonce) {
     "x-abhi": "challenge",
     "content-security-policy":
       `default-src 'none'; script-src 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'nonce-${nonce}'; ` +
-      `connect-src 'self'; worker-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      `connect-src 'self'; worker-src 'self'; img-src 'self' data:${imgSrc ? ` ${imgSrc}` : ""}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
   };
 }
 

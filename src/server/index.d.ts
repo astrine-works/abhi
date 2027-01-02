@@ -44,6 +44,17 @@ export interface LogEvent {
   id?: string;
 }
 
+export interface BrandingOptions {
+  /** Look of the checking and built-in blocked pages. Default `"ring"`. */
+  style?: "ring" | "segments" | "glyphs";
+  /** An image path on your site (`"/logo.svg"`), an https URL or a `data:image/…` URI. */
+  logo?: string;
+  /** Shown instead of the hostname. */
+  name?: string;
+  /** Accent colour as hex, e.g. `"#1e90ff"`. Also used by the form widget. */
+  color?: string;
+}
+
 export interface BlockedOptions {
   dir?: string;
   file?: string;
@@ -100,6 +111,7 @@ export interface Options {
   status?: number;
   title?: string;
   brand?: boolean;
+  branding?: BrandingOptions;
 }
 
 export type NodeMiddleware = (req: IncomingMessage, res: ServerResponse, next?: (err?: unknown) => void) => Promise<unknown>;

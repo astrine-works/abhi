@@ -1,6 +1,6 @@
 # abhi
 
-**Memory-hard proof-of-work bot protection.** abhi puts an invisible "checking your browser" screen in front of your site, and ships a one-click captcha for your forms. Crawlers, web-filter classifiers, headless browsers and scrapers get stopped. Real visitors wait about half a second.
+**Memory-hard proof-of-work bot protection.** abhi puts an invisible "checking your browser" screen in front of your site, and ships a one-click captcha for your forms. It stops crawlers, web-filter classifiers, scrapers and headless browsers left at their defaults. A bot set up to look like a browser [gets through](#limits). Real visitors wait about half a second.
 
 ![abhi's checking screen: a thin progress ring next to the site name, then a filled check and "verified"](docs/checking.png)
 
@@ -14,7 +14,7 @@
 - **No content without a real browser.** Unverified requests get a tiny `noindex` page with nothing to scrape or categorize.
 - **Search engines still find you.** Google, Bing and others are let in after a DNS check proves it's really them. [Turn it off](docs/configuration.md#allowsearchengines) for private sites.
 - **Proof of work that browsers solve at native speed.** scrypt in a WASM module that abhi assembles at runtime. Native solvers get no speed edge.
-- **Sees through automation.** Puppeteer, Playwright, Selenium, jsdom and the puppeteer-extra stealth plugin get caught by in-page checks.
+- **Catches off-the-shelf automation.** Headless Puppeteer, Playwright and Selenium as they come, jsdom and the puppeteer-extra stealth plugin get caught. A headless browser configured to look ordinary [does not](#limits).
 - **Stops rewriting web proxies.** Service-worker proxies such as dynamo have to drop your Content Security Policy, and the checking screen notices.
 - **Knows the filters.** Securly, Deledao, GoGuardian, Lightspeed, Cisco, Zscaler, Fortiguard, iboss and dozens more are blocked on sight.
 - **Holds up in a flood.** Per-client limits, a waiting line for new visitors, and connection-level protection for Node servers with no CDN in front.
@@ -143,6 +143,7 @@ All runs on one machine (16-core x86, Chrome 150). Bot runs used the real tools 
 | headless Chrome over CDP, Puppeteer-style | blocked, score 110 |
 | puppeteer-extra-plugin-stealth 2.11.2 headless | blocked, score 245 |
 | puppeteer-extra-plugin-stealth 2.11.2, headful on a real desktop with a GPU | blocked, score 150: the stealth patches show up as page vs. worker mismatches |
+| headless Chrome 150 with launch flags only, no script patches ([below](#limits)) | **passes**: score 0 with a GPU; without one, score 30 and one harder puzzle |
 | real desktop Chrome, no automation | **passes**: score 0, 553ms, no step-up |
 
 **Floods, with nothing in front.** Node on one core with `shield: true`, attacked by 6 other cores from real, separate addresses. *Members* already have a pass, *visitors* are new and have to solve the puzzle. The numbers are how many got their page. Runs last 12 seconds, or 30 (†) and 25 (‡). Reproduce with [`npm run flood`](docs/hosting.md#test-it-yourself) (Linux).
@@ -166,6 +167,7 @@ Members do feel a botnet flood: their median page went from 1ms to about 0.3s wh
 - **abhi is not network-level DDoS protection.** The rate limits, shield, `harden` and firewall rules handle floods that reach your server. A flood bigger than your uplink is decided before that, and no software on the server can change it. Use a host with DDoS filtering, or a CDN.
 - **A big enough botnet still wins.** Request floods are bounded per address, so the attacker needs more addresses. Thousands of machines that each behave like a browser are, one by one, indistinguishable from a crowd.
 - **The environment report is client-side.** Everything in it can be forged except the [layout probe](docs/reference.md#the-layout-probe), which has to be computed. That stops plain scripts and jsdom, not a bot author who reads the source: a purpose-built CSS engine of about a hundred lines passes. So does a real, headed browser driven by a program, with a few lines of code. Either way they pay full scrypt cost per identity, and per-IP strikes and rate limits cap their throughput.
+- **A headless browser with the right launch flags passes.** Chrome 150 with an ordinary user agent, `navigator.webdriver` turned off, and a pointer and screen size declared on the command line gets in without any script patching, with or without a GPU. So does a script that asks a browser only for the [layout probe](docs/reference.md#the-layout-probe)'s boxes and makes up the rest. The checks catch tools as they come, not someone who configures them to get past.
 - **Headful Chrome driven over CDP without stealth patches,** on a real desktop with a GPU, only trips the CDP probe. It gets the harder puzzle, not a block. The same goes for a real person with DevTools open.
 - **Filter vendors don't publish their crawler UAs,** and many crawl with ordinary browser UAs. Against those, layers 3 to 6 do the work, not the UA list.
 - **On-device filter extensions** read pages after the user is already in. Server-side protection can't stop that.

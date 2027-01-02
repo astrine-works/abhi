@@ -48,7 +48,7 @@ export function codeFor(reason = "") {
   return "blocked";
 }
 
-export function createBlocked(input, prefix, brand) {
+export function createBlocked(input, prefix, brand, branding) {
   const opt = typeof input === "string" ? { dir: input } : { ...(input || {}) };
   const base = `${prefix}/blocked`;
   const status = opt.status || 403;
@@ -148,13 +148,13 @@ export function createBlocked(input, prefix, brand) {
       });
     }
     const html = renderBlocked({
-      nonce, id, brand, title: opt.title, heading: opt.heading, message: opt.message || REASONS[code],
+      nonce, id, brand, branding, title: opt.title, heading: opt.heading, message: opt.message || REASONS[code],
     });
     return new Reply(ctx.method === "HEAD" ? null : html, {
       status,
       headers: pageHeaders({
         "x-frame-options": "DENY",
-        "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+        "content-security-policy": `default-src 'none'; style-src 'nonce-${nonce}'; img-src 'self' data:${branding.imgSrc ? ` ${branding.imgSrc}` : ""}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       }),
     });
   }

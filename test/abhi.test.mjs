@@ -219,6 +219,34 @@ test("suspicious-but-not-definitive signals get a harder step-up puzzle", async 
   assert.equal(ok.ok, true, JSON.stringify(ok));
 });
 
+// Solves a challenge and answers it with a clean report, but for `extra`.
+async function answer(extra, widget) {
+  const g = mk();
+  const cfg = widget ? (await (await post(g, "/.abhi/challenge", {})).json()).challenge : await challenge(g);
+  const sig = { ...cleanSignals(cfg), ...extra };
+  return (await post(g, "/.abhi/verify", { t: cfg.t, n: solveChallenge(cfg), g: encode(sig, cfg) })).json();
+}
+
+test("what a form's own page defines or patches doesn't block its visitors", async () => {
+  // A Buffer polyfill, <div id="emit">, Zone.js or Sentry wrapping toString.
+  const own = { auto: ["Buffer", "emit", "spawn", "node", "stack", "__coverage__", "Cypress"], nat: false };
+  assert.ok((await answer(own, true)).token);
+  assert.equal((await answer({ auto: ["Buffer", "__playwright__binding__"] }, true)).ok, false);
+  // The checking page is ours: there they still mean something.
+  assert.equal((await answer({ auto: ["Buffer"] })).ok, false);
+  assert.equal((await answer({ nat: false })).ok, false);
+});
+
+test("input doesn't cancel what else the report says", async () => {
+  assert.ok((await answer({ cdp: true, ev: 5 })).retry);
+});
+
+test("a tab that was never shown may have no window size", async () => {
+  const scr = [1920, 1080, 1920, 1040, 0, 0, 1920, 960, 1, 24];
+  assert.ok((await answer({ scr, ev: 0, hid: true })).cookie);
+  assert.ok((await answer({ scr, ev: 0, hid: false })).retry);
+});
+
 test("worker/UA inconsistency (spoofed UA) is caught", async () => {
   const g = mk();
   const cfg = await challenge(g);
@@ -385,9 +413,13 @@ test("framing from another site doesn't spend the visitor's rate limit", async (
   assert.equal((await get(g, "/")).headers.get("x-abhi"), "challenge");
 });
 
-test("an expired challenge is renewed only for its own client, at current risk", async () => {
-  const g = mk({ challengeTTL: -1 });
+test("an expired challenge is renewed only for its own client, at current risk", async (t) => {
+  const clock = Date.now.bind(Date);
+  let ahead = 0;
+  t.mock.method(Date, "now", () => clock() + ahead);
+  const g = mk({ challengeTTL: 1 });
   const cfg = await challenge(g);
+  ahead += 2000;
   const body = { t: cfg.t, n: [], g: "" };
   assert.equal((await post(g, "/.abhi/verify", body, "198.51.100.7")).status, 403);
   const same = await post(g, "/.abhi/verify", body);
@@ -395,6 +427,7 @@ test("an expired challenge is renewed only for its own client, at current risk",
   assert.ok((await same.json()).retry);
   assert.equal((await post(g, "/.abhi/verify", body)).status, 409, "once");
   const another = { ...body, t: (await challenge(g)).t };
+  ahead += 2000;
   const risky = await (await post(g, "/.abhi/verify", another, IP, { "accept-language": "" })).json();
   assert.ok(risky.retry.b > cfg.b, "a worse-looking client gets a harder renewal");
 });
@@ -1214,6 +1247,44 @@ test("brand: the checking and blocked pages link to abhi, brand: false removes i
   const off = mk({ brand: false });
   assert.doesNotMatch(await (await get(off, "/")).text(), /protected by|github\.com\/astrine-works/);
   assert.doesNotMatch(await (await get(off, "/", bot)).text(), /protected by|github\.com\/astrine-works/);
+});
+
+test("branding: logo, name, style and colour reach both pages", async () => {
+  const bot = { "user-agent": "curl/8.0", accept: "text/html" };
+  for (const style of ["ring", "segments", "glyphs"]) {
+    const g = mk({ branding: { style, logo: "https://cdn.test/l.png", name: "<Acme>", color: "#1e9" } });
+    for (const res of [await get(g, "/"), await get(g, "/", bot)]) {
+      const html = await res.text();
+      assert.match(html, /<img class="lo" src="https:\/\/cdn\.test\/l\.png" alt="">/, style);
+      assert.match(html, /--acc:#11ee99/, style);
+      assert.match(html, /protected by <b>abhi<\/b>/, style);
+      assert.match(res.headers.get("content-security-policy"), /img-src 'self' data: https:\/\/cdn\.test;/, style);
+    }
+    const page = await (await get(g, "/")).text();
+    assert.match(page, /data-fixed>&lt;Acme&gt;</, style);
+    assert.equal(page.includes('id="abhi-g"'), style === "glyphs");
+    assert.equal(page.includes('id="abhi-p"'), style === "glyphs");
+    assert.equal(page.includes(`>0/${easy.count}<`), style === "segments");
+  }
+  const widget = await (await post(mk({ branding: { color: "#102030" } }), "/.abhi/challenge", {})).json();
+  assert.deepEqual(widget.theme, { color: "#102030", on: "#fff" });
+});
+
+test("branding.logo on the site itself loads without a pass, and nothing else does", async () => {
+  const g = mk({ branding: { logo: "/img/logo.svg" } });
+  assert.equal(await get(g, "/img/logo.svg"), null);
+  assert.equal(await get(g, "/img/logo.svg?v=2"), null);
+  for (const path of ["/img/logo.svg/x", "/img/", "/img/%6Cogo.svg"]) assert.ok(await get(g, path), path);
+  assert.ok(await post(g, "/img/logo.svg", {}), "only reading it is open");
+});
+
+test("branding that would break out of the page or open it up is refused", () => {
+  assert.throws(() => mk({ branding: { color: "red;}body{display:none" } }), /color/);
+  assert.throws(() => mk({ branding: { style: "matrix" } }), /style/);
+  assert.throws(() => mk({ branding: { logoUrl: "/a.png" } }), /unknown branding/);
+  for (const logo of ["/", "/admin", "//evil.test/a.png", "/\\evil.test/a.png", "http://cdn.test/a.png", "logo.png", "javascript:alert(1)"]) {
+    assert.throws(() => mk({ branding: { logo } }), /logo/, logo);
+  }
 });
 
 test("report values are trimmed and printable before they reach logs", async () => {

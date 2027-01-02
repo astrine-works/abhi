@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.9.0
+
+- New `branding` option: your logo, name and accent color on the checking and built-in blocked pages, keeping the abhi footer. The form widget takes the color
+- New page styles, `branding.style`: `"segments"` and `"glyphs"`. `"ring"`, the current look, stays the default
+- **Security:** with Hono and other routers that read the raw URL on Bun or Deno, a path with `..` in it could reach guarded pages through a `protect` exemption or a `blocked.redirect` page
+- **Security:** with `shield` on, a flood could now and then get a request through to your app with no check at all
+- **Security:** in `abhi-mixed.nft`, one address flooding could lock out every direct visitor. **Copy the new file**
+- **Security:** all three firewall files left UDP port 443 (HTTP/3) open, so `abhi-cloudflare.nft` could be bypassed. **Copy the new files**
+- **Security:** the example in the docs for protecting part of a site left `/members` and `/Members` open while `/members/` was guarded. If you copied it, [update it](docs/configuration.md#protect)
+- The widget no longer blocks, and bans, every visitor of pages that use Zone.js (Angular) or Sentry, or have a global or element id such as `Buffer`, `emit` or `spawn`
+- Sites with `playwright` or `puppeteer` in their host name no longer block everyone
+- Links opened in a background tab are no longer scored as having no window, and a slow worker script no longer leaves such a tab checking forever
+- `harden()` no longer cuts off slow downloads that are still moving
+- The Caddy gate no longer refuses visitors who have a pass while their address is flooding. Update `gate.mjs`
+- The widget unticks itself after Back, works under Trusted Types, and text on the checking page wraps on narrow phones
+- `sig:human-input` only lowers the score when there is no other finding about the browser
+- `challengeTTL` values that can't work, such as `"5m"` or `0`, now throw
+- The README now says that a headless browser configured to look ordinary gets through
+
 ## 0.8.1
 
 - **Security:** `protect` exemptions could be used to reach guarded pages, if the app reads a path differently than abhi: `/members%2Fx` with a static file server, `/%40staff/x`, and `//x/members/` in servers that use `new URL(req.url, …)`. A path is now only exempt if every one of those readings is. If something you exempted is called with a double slash at the start (`//webhooks/…`), fix its URL

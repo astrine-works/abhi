@@ -135,7 +135,7 @@ It adds a hidden `abhi-token` field to the form. On the server, pass its value t
 | event | |
 |---|---|
 | `abhi:solve` | done. The token is in `event.detail.token`. |
-| `abhi:expired` | the token is about to run out (5 minutes), so the widget unticked itself. With `auto` it starts again. |
+| `abhi:expired` | the token is about to run out (5 minutes), or Back restored a page whose token may be used, so the widget unticked itself. With `auto` it starts again. |
 | `abhi:error` | didn't work. The reason is in `event.detail.error`. |
 
 Both bubble, so you can listen on the form.
@@ -152,9 +152,9 @@ form.addEventListener("submit", async (event) => {
 });
 ```
 
-**Styling.** The button follows the visitor's light or dark mode. Style it from outside with `abhi-widget::part(button) { border-radius: 4px }`.
+**Styling.** The button follows the visitor's light or dark mode. Style it from outside with `abhi-widget::part(button) { border-radius: 4px }`. The ring takes [`branding.color`](configuration.md#branding); a page can override it with `abhi-widget { --abhi-color: #1e90ff }`, and the check mark on it with `--abhi-on`.
 
-**Content Security Policy.** The page needs `script-src 'self'`, `connect-src 'self'`, `worker-src 'self'` and `style-src 'unsafe-inline'`. Without the last one it works but looks unstyled. Add `'wasm-unsafe-eval'` to `script-src` to keep it fast in browsers that can't use workers.
+**Content Security Policy.** The page needs `script-src 'self'`, `connect-src 'self'`, `worker-src 'self'` and `style-src 'unsafe-inline'`. Without the last one it works but looks unstyled. Add `'wasm-unsafe-eval'` to `script-src` to keep it fast in browsers that can't use workers. The widget works under `require-trusted-types-for 'script'`; if you also list policy names in `trusted-types`, add `abhi`, or the puzzle is solved without workers, more slowly.
 
 **Same site only.** The page and abhi have to be on the same host.
 
@@ -243,9 +243,9 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 
 | reason | points | |
 |---|---|---|
-| `sig:webdriver`, `sig:webdriver-hidden`, `sig:automation:…`, `sig:headless` | blocks | driven by a program |
+| `sig:webdriver`, `sig:webdriver-hidden`, `sig:automation:…`, `sig:headless` | blocks | driven by a program. On a form's page, automation names that a site may define itself (`Buffer`, `emit`, `Cypress` and the like) don't count. |
 | `sig:layout:<wrong>-of-<all>` | blocks | the [layout probe](#the-layout-probe): boxes that weren't where a browser puts them. Without numbers: no usable answer. |
-| `sig:no-html-dda`, `sig:patched-natives` | blocks | not a real browser |
+| `sig:no-html-dda`, `sig:patched-natives` | blocks | not a real browser. `sig:patched-natives` is for the checking page only: libraries on a form's page patch these too. |
 | `sig:csp-ignored` | blocks | the browser ran code a Content Security Policy forbids: a rewriting web proxy, or CSP switched off |
 | `sig:missing`, `sig:malformed` | blocks | broken or made-up report |
 | `sig:realm-mismatch:…`, `sig:gpu-spoofed`, `sig:ua-differs-from-http`, `sig:engine:…` | 50 | the browser lies about itself |
@@ -263,7 +263,7 @@ Findings are added up. 30 or more means one harder puzzle, 70 or more a block ([
 | `sig:csp-unknown` | 15 | checking page only: couldn't tell whether a Content Security Policy is enforced |
 | `sig:no-cores`, `sig:no-webgl` | 10 | |
 | `sig:utc-timezone`, `sig:zero-rtt`, `sig:fresh-tab` | 8, 5, 3 | |
-| `sig:human-input` | −10 | the mouse, keyboard or touchscreen was used |
+| `sig:human-input` | −10 | the mouse, keyboard or touchscreen was used, and the browser report has no other finding |
 | `pow:too-fast` | 25 | solved faster than a browser can |
 | (each earlier strike) | 10 | |
 

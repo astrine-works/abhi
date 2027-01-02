@@ -183,11 +183,11 @@ Behind Cloudflare, uncomment `trusted_proxies` and `client_ip_headers` in the ex
 abhi({ secret, shield: true, trustProxy: "cloudflare" });
 ```
 
-Then make sure only Cloudflare can reach your server. Either connect it with a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), or set up firewall rules that accept only [Cloudflare's addresses](https://www.cloudflare.com/ips/) on ports 80 and 443. [`examples/server/abhi-cloudflare.nft`](../examples/server/abhi-cloudflare.nft) does this for Linux. Without these rules, attackers who know your server's IP go around Cloudflare entirely. In our test, a direct-IP flood took the server down in 5 seconds; with the firewall rules, the same flood was invisible.
+Then make sure only Cloudflare can reach your server. Either connect it with a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), or set up firewall rules that accept only [Cloudflare's addresses](https://www.cloudflare.com/ips/) on ports 80 and 443, both TCP and UDP (HTTP/3, which Caddy serves by default, uses UDP). [`examples/server/abhi-cloudflare.nft`](../examples/server/abhi-cloudflare.nft) does this for Linux. Without these rules, attackers who know your server's IP go around Cloudflare entirely. In our test, a direct-IP flood took the server down in 5 seconds; with the firewall rules, the same flood was invisible.
 
 Don't use [`examples/server/abhi.nft`](../examples/server/abhi.nft) (the per-IP rate-limit rules) behind Cloudflare. All connections come from Cloudflare's addresses, so the per-IP limits would treat every visitor as one client.
 
-If some of your hostnames are behind Cloudflare and others face the internet directly, use [`examples/server/abhi-mixed.nft`](../examples/server/abhi-mixed.nft) instead. It lets Cloudflare traffic through freely and rate-limits everything else — per IP and globally — so a direct-IP flood can't take down the server while Cloudflare-proxied sites stay fast.
+If some of your hostnames are behind Cloudflare and others face the internet directly, use [`examples/server/abhi-mixed.nft`](../examples/server/abhi-mixed.nft) instead. It lets Cloudflare traffic through freely and rate-limits everything else — per IP, and for new connections all addresses together — so a direct-IP flood can't take down the server while Cloudflare-proxied sites stay fast.
 
 If Nginx is behind Cloudflare as well, use `trustProxy: 2`.
 
@@ -303,7 +303,7 @@ sudo nft list table inet abhi      # look at it
 sudo nft delete table inet abhi    # remove it
 ```
 
-For each address, on ports 80 and 443 only:
+For each address, on ports 80 and 443 only, TCP and UDP (HTTP/3):
 
 | | limit |
 |---|---|

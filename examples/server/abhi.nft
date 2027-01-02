@@ -20,7 +20,8 @@ table inet abhi {
 
 	chain input {
 		type filter hook input priority filter - 5; policy accept;
-		tcp dport { 80, 443 } ct state new jump web
+		# TCP, and UDP for HTTP/3.
+		meta l4proto { tcp, udp } th dport { 80, 443 } ct state new jump web
 	}
 
 	chain web {

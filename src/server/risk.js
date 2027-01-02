@@ -164,6 +164,13 @@ export function requestRisk(ctx, cfg) {
 
 // ---------------------------------------------------------------------------
 
+// Names a site's own page may well have (a polyfill, a test tool, an element with
+// that id). On the checking page, which is ours, they still count.
+const PAGE_NAMES = new Set([
+  "emit", "spawn", "Buffer", "webdriver", "geb", "awesomium", "RunPerfTest", "fmget_targets",
+  "domAutomation", "__coverage__", "Cypress", "__cypress", "node", "stack",
+]);
+
 const SOFTWARE_GL = /swiftshader|llvmpipe|softpipe|lavapipe|mesa offscreen|microsoft basic render|vmware|virtualbox|parallels|svga3d|apple software renderer/i;
 const MAX_SIGNAL_SIZE = 16 * 1024;
 // Report values end up in reasons, and reasons in logs: keep them short and printable.
@@ -194,13 +201,15 @@ export function signalRisk(sig, ctx, boxes, scores = SCORES, ownPage = false) {
   const touchOS = p.os === "ios" || (p.os === "mac" && sig.mtp > 1);
 
   // --- definitive: only under automation, fake DOMs or rewriting proxies ---
-  if (Array.isArray(sig.auto) && sig.auto.length) add("sig:automation", names(sig.auto));
+  const auto = !Array.isArray(sig.auto) ? [] : ownPage ? sig.auto : sig.auto.filter((n) => !PAGE_NAMES.has(n));
+  if (auto.length) add("sig:automation", names(auto));
   if (sig.wd === true) add("sig:webdriver");
   if (sig.all !== true) add("sig:no-html-dda"); // document.all quirk: jsdom, happy-dom, linkedom...
   const wrong = wrongBoxes(boxes, sig.box); // no layout engine, or a guess
   if (wrong !== 0) add("sig:layout", wrong === null ? undefined : `${wrong}-of-${boxes.length / 4}`);
   if (/headless/i.test(ua) || (sig.uad && JSON.stringify(sig.uad.b || "").match(/headless/i))) add("sig:headless");
-  if (sig.nat === false) add("sig:patched-natives");
+  // A form's page may wrap Function.prototype.toString itself: Zone.js and Sentry do.
+  if (ownPage && sig.nat === false) add("sig:patched-natives");
   if (sig.rwd === true) add("sig:webdriver-hidden"); // true in a clean realm, hidden in the page
   if (sig.csp === true) add("sig:csp-ignored"); // a web proxy, or CSP switched off
   else if (ownPage && sig.csp !== false) add("sig:csp-unknown");
@@ -241,7 +250,7 @@ export function signalRisk(sig, ctx, boxes, scores = SCORES, ownPage = false) {
   const scr = Array.isArray(sig.scr) ? sig.scr : [];
   const [sw, sh, , , ow, oh, iw, ih] = scr;
   if (!sw || !sh) add("sig:no-screen");
-  if (ow === 0 && oh === 0 && !sig.fr && !p.mobile && !touchOS) add("sig:zero-outer-window");
+  if (ow === 0 && oh === 0 && !sig.fr && !sig.hid && !p.mobile && !touchOS) add("sig:zero-outer-window");
   if (iw > sw + 8 && sw > 0 && !p.mobile) add("sig:viewport-wider-than-screen");
   if (sw === 800 && sh === 600 && !p.mobile) add("sig:default-800x600");
   if (!Array.isArray(sig.lang) || sig.lang.length === 0) add("sig:no-languages");
@@ -260,7 +269,8 @@ export function signalRisk(sig, ctx, boxes, scores = SCORES, ownPage = false) {
   if (sig.hl === 1 && sig.ref === false) add("sig:fresh-tab");
 
   // --- humans move -----------------------------------------------------------
-  if (sig.ev > 0) add("sig:human-input");
+  // It only vouches for a clean report: one mouse move must not undo a finding.
+  if (sig.ev > 0 && !out.reasons.some((r) => r.startsWith("sig:"))) add("sig:human-input");
 
   return out;
 }

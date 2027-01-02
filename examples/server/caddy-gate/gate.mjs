@@ -36,17 +36,6 @@ const guard = abhi({
 const middleware = guard.node();
 
 const server = createServer((req, res) => {
-  // Fast path: reject clients already over their rate limit before the full
-  // middleware runs. flooding() is synchronous and costs almost nothing.
-  // Connection: close stops Caddy from reusing this connection for more
-  // flood requests, which prevents connections from piling up.
-  const ip = req.headers["x-forwarded-for"]?.split(",")[0]?.trim();
-  if (ip && guard.flooding(ip)) {
-    res.writeHead(429, { "retry-after": "60", connection: "close" });
-    res.end();
-    return;
-  }
-
   // When Caddy sends an auth check, it sets X-Gate-Uri to the original path
   // and X-Gate-Method to the original method. Direct requests to /.abhi/*
   // (the panel, the verify endpoint, etc.) don't have these headers.

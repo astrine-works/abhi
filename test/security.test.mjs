@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
+import http2 from "node:http2";
+import net from "node:net";
 import test from "node:test";
 import { abhi, classifyUA, parseUA } from "../src/server/index.js";
+import { harden } from "../src/server/node.js";
 import { signalRisk } from "../src/server/risk.js";
 
 const SECRET = "test-secret-0123456789";
@@ -126,4 +131,77 @@ test("a patched language setting with DevTools open gets a harder puzzle, not a 
   const score = (tamp) => report(CHROME, { sc: true, uad: { b: ["Google Chrome/131"], m: false }, tamp, cdp: true }).score;
   assert.ok(score(["languages", "language"]) < 70);
   assert.ok(score(["languages", "userAgent"]) >= 70, "anything more than the locale still blocks");
+});
+
+// One big write, as `res.send(buffer)` does: its length shows no progress until all of it is out.
+const BIG = Buffer.alloc(16 * 1024 * 1024);
+async function hardened(t, module) {
+  const server = module.createServer((req, res) => res.end(BIG));
+  harden(server, abhi({ secret: SECRET }), { stalledMs: 1000 });
+  const sockets = new Set();
+  server.on("connection", (socket) => sockets.add(socket));
+  t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  return { port: server.address().port, sockets };
+}
+
+// A few MB a second at most, never stopping.
+function readSlowly(t, stream) {
+  let size = 0;
+  const timer = setInterval(() => {
+    for (let n = 0, chunk; n < 64 * 1024 && (chunk = stream.read()); n += chunk.length) size += chunk.length;
+    stream.read(0);
+  }, 20);
+  t.after(() => clearInterval(timer));
+  return new Promise((resolve) => {
+    stream.on("readable", () => {});
+    stream.on("error", () => {});
+    stream.once("close", () => resolve(size));
+    stream.once("end", () => resolve(size));
+  });
+}
+
+test("harden lets a slow download that's still moving finish", { timeout: 30_000 }, async (t) => {
+  await Promise.all([
+    t.test("HTTP/1", async (t) => {
+      const { port } = await hardened(t, http);
+      const socket = net.connect(port, "127.0.0.1");
+      socket.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      assert.ok((await readSlowly(t, socket)) > BIG.length);
+    }),
+    t.test("HTTP/2", async (t) => {
+      const { port } = await hardened(t, http2);
+      const session = http2.connect(`http://127.0.0.1:${port}`);
+      session.on("error", () => {});
+      t.after(() => session.destroy());
+      assert.equal(await readSlowly(t, session.request()), BIG.length);
+    }),
+  ]);
+});
+
+test("harden cuts a client that stopped reading, PINGs or not", { timeout: 30_000 }, async (t) => {
+  await Promise.all([
+    t.test("HTTP/1", async (t) => {
+      const { port, sockets } = await hardened(t, http);
+      const socket = net.connect(port, "127.0.0.1");
+      socket.on("error", () => {});
+      t.after(() => socket.destroy());
+      socket.pause();
+      socket.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+      // A paused client can't see the reset, so watch our end of it.
+      while (!sockets.size) await new Promise((r) => setTimeout(r, 10));
+      await once([...sockets][0], "close");
+    }),
+    t.test("HTTP/2", async (t) => {
+      const { port } = await hardened(t, http2);
+      const session = http2.connect(`http://127.0.0.1:${port}`, { maxOutstandingPings: 10_000 });
+      session.on("error", () => {});
+      t.after(() => session.destroy());
+      session.request().on("error", () => {}); // never read: its window fills and stays full
+      // Far more answers than a still-reading client has to take.
+      const pings = setInterval(() => { for (let i = 0; i < 200 && !session.destroyed; i++) session.ping(() => {}); }, 50);
+      t.after(() => clearInterval(pings));
+      await new Promise((resolve) => session.once("close", resolve)); // with ECONNRESET
+    }),
+  ]);
 });

@@ -45,6 +45,7 @@ Options that are objects (`pow`, `thresholds`, `scores`, `networks`, `rateLimit`
 | [`status`](#status-title-and-brand) | `403` | HTTP status of the checking page |
 | [`title`](#status-title-and-brand) | `"One moment…"` | its tab title |
 | [`brand`](#status-title-and-brand) | `true` | the small "protected by abhi" link and id footer |
+| [`branding`](#branding) | abhi's plain look | your logo, name and color, and the page style |
 
 A **client** in this document is one IPv4 address, or one IPv6 /64 (the smallest block a single customer gets).
 
@@ -110,11 +111,11 @@ abhi({ secret, protect: (ctx) => !ctx.url.pathname.startsWith("/webhooks/") });
 
 It gets the [context object](reference.md#the-context-object), may be async, and isn't asked about abhi's own URLs under `prefix`. Unprotected requests still count towards [`clientLimit`](#clientlimit).
 
-- Match with a trailing slash (`/webhooks/`). `startsWith("/web")` would also open `/web-admin`.
-- Express and some other routers ignore case. When you list what to guard, compare in lower case: `ctx.url.pathname.toLowerCase().startsWith("/admin/")`.
+- When you exempt, match with a trailing slash (`/webhooks/`). `startsWith("/web")` would also open `/web-admin`.
+- When you list what to guard, include the path without the slash and ignore case, as Express and some other routers do: `/^\/admin(\/|$)/i.test(ctx.url.pathname)`.
 - A path spelled with `//` or escapes (`/%61dmin`, `/admin%2Fx`) is guarded if its plain spelling would be. So is `//x/admin`, which some servers take for `/admin` on a host named `x`.
-- To guard only part of a site, return `true` for that part: `(ctx) => ctx.url.pathname.toLowerCase().startsWith("/admin/")`.
-- On Node, a path the URL parser had to clean up (`/webhooks/../admin`) is always guarded. So is, everywhere, one that hides `..` behind an encoded slash (`/webhooks/..%2Fadmin`).
+- To guard only part of a site, return `true` for that part: `(ctx) => /^\/admin(\/|$)/i.test(ctx.url.pathname)`.
+- A path the URL parser had to clean up (`/webhooks/../admin`) is always guarded. So is one that hides `..` behind an encoded slash (`/webhooks/..%2Fadmin`).
 - Never exempt by a header the client controls, such as `user-agent`.
 
 ### `trustProxy`
@@ -353,7 +354,7 @@ abhi({
 
 ### `challengeTTL`
 
-Seconds until a puzzle expires. A visitor whose puzzle expired (a laptop that went to sleep, say) gets a new one automatically. An expired puzzle can be swapped once, within 10 minutes. After that the checking page reloads.
+Seconds until a puzzle expires, at least 1. A visitor whose puzzle expired (a laptop that went to sleep, say) gets a new one automatically. An expired puzzle can be swapped once, within 10 minutes. After that the checking page reloads.
 
 ## Limits
 
@@ -491,6 +492,37 @@ Details:
 ### `status`, `title` and `brand`
 
 The checking page's HTTP status, its tab title, and whether the small "protected by abhi" link and id footer are shown (on the built-in blocked page too). Keep `status` an error code, so that caches and crawlers don't take the checking page for your content.
+
+### `branding`
+
+Puts your logo, name and color on the checking page and the built-in blocked page. The "protected by abhi" footer stays; [`brand`](#status-title-and-brand) controls that.
+
+```js
+abhi({
+  secret,
+  branding: {
+    style: "segments",
+    logo: "/logo.svg",
+    name: "Example",
+    color: "#1e90ff",
+  },
+});
+```
+
+| field | default | |
+|---|---|---|
+| `style` | `"ring"` | `"ring"`: a small spinner beside the text. `"segments"`: one arc per sub-puzzle around a shield, with a counter. `"glyphs"`: a dial showing the percentage, over a screen of flickering characters. |
+| `logo` | none | replaces the shield of `segments`, and sits above `ring` and `glyphs` |
+| `name` | the hostname | shown on the checking page |
+| `color` | black or white, by the visitor's theme | a hex color. The [form widget](reference.md#the-form-widget) uses it too. |
+
+`logo` is one of:
+
+- **A path on your site** (`"/logo.svg"`). It has to end in an image extension. abhi lets everyone load that one path, so that visitors who haven't passed yet can see it.
+- **An https URL.** The page's Content Security Policy allows that one origin. The host has to serve it to visitors without a pass, so don't point at a site abhi guards.
+- **A `data:image/…` URI.** No extra request, but it is sent with every checking page: keep it small.
+
+A [custom blocked page](#blocked) is yours already and ignores `branding`.
 
 ## `harden()`
 

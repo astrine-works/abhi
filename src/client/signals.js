@@ -33,7 +33,8 @@ function automation() {
   const de = d.documentElement;
   for (const a of ["webdriver", "selenium", "driver"]) if (safe(() => de.getAttribute(a) !== null, false)) hits.push("@" + a);
   if (safe(() => typeof process === "object" && !!process.versions && !!process.versions.node, false)) hits.push("node");
-  if (safe(() => /puppeteer|playwright|__pw|pptr:/i.test(new Error().stack), false)) hits.push("stack");
+  // Without the scripts' addresses: a site's own name may have "playwright" in it.
+  if (safe(() => /puppeteer|playwright|__pw|pptr:/i.test(new Error().stack.replace(/\b(?:https?|file):\/\/[^\s)]*/gi, "")), false)) hits.push("stack");
   return hits;
 }
 
@@ -101,14 +102,18 @@ function tampered() {
     if (cleanWebdriver !== null && cleanWebdriver !== navigator.webdriver) realm.push("webdriver");
   });
   safe(() => { getParam = fw.WebGLRenderingContext.prototype.getParameter; });
+  // While the frame is still there: a removed one's console reaches nobody.
+  const cdp = devtools(safe(() => fw.console, null) || console);
   if (frame) safe(() => frame.remove());
-  return { list: out, native, realm, cleanWebdriver, getParam };
+  return { list: out, native, realm, cleanWebdriver, getParam, cdp };
 }
 
 // Chrome DevTools Protocol (Puppeteer / Playwright / Selenium 4 all enable
 // the Runtime domain): the inspector serializes console arguments. Older
 // Chromes read `stack` on errors; current ones read `name` one extra time.
-function devtools() {
+// `console` is a clean frame's: a page that wraps its own (error trackers do)
+// reads what it's given, too.
+function devtools(console) {
   let stack = false, names = 0;
   safe(() => {
     const e = new Error("");
@@ -234,7 +239,7 @@ export async function collectSignals(cfg, worker) {
     gl: glClean,
     glp: glPage,
     auto: automation(),
-    cdp: devtools(),
+    cdp: tamp.cdp,
     perm: await permissions(),
     csp: await csp,
     tamp: tamp.list,
@@ -250,6 +255,8 @@ export async function collectSignals(cfg, worker) {
     ptr: safe(() => [matchMedia("(pointer:fine)").matches, matchMedia("(hover:hover)").matches, matchMedia("(any-pointer:none)").matches], null),
     rtt: safe(() => (n.connection ? n.connection.rtt : -1), -1),
     foc: safe(() => document.hasFocus(), true),
+    // A tab that was never shown may have no window size yet.
+    hid: safe(() => document.visibilityState !== "visible", false),
     hl: safe(() => history.length, 0),
     ref: safe(() => !!document.referrer, false),
   };

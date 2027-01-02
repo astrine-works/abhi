@@ -62,7 +62,8 @@ table inet abhi {
 
 		# ALL packets on 80/443, not just new connections. This throttles
 		# established flood connections too, not just the initial SYN.
-		tcp dport { 80, 443 } jump web
+		# TCP, and UDP for HTTP/3.
+		meta l4proto { tcp, udp } th dport { 80, 443 } jump web
 	}
 
 	chain web {
@@ -70,13 +71,15 @@ table inet abhi {
 		ip saddr @cf4 accept
 		ip6 saddr @cf6 accept
 
-		# All non-CF traffic combined: 200 packets/sec, burst 50.
-		# This caps the total damage from a botnet with many addresses.
-		limit rate over 200/second burst 50 packets drop
-
 		# Per IP: 30 packets/sec, burst 5. Enough for browsing.
 		update @rate4 { ip saddr limit rate over 30/second burst 5 packets } drop
 		update @rate6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 30/second burst 5 packets } drop
+
+		# All non-CF addresses combined: 200 new connections' packets a second,
+		# burst 50. This caps the damage from a botnet with many addresses.
+		# After the per-IP limits, so that one address can't use it all up, and
+		# not for established connections, whose downloads would.
+		ct state != established limit rate over 200/second burst 50 packets drop
 
 		# Max 5 concurrent connections per IP (new connections only).
 		ct state new add @open4 { ip saddr ct count over 5 } drop

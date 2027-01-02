@@ -324,3 +324,31 @@ test("scores: findings can be made to block, or be ignored", async () => {
   assert.throws(() => mk({ scores: { "sig:devtool-protocol": "block" } }), /unknown scores/);
   assert.throws(() => mk({ scores: { "sig:layout": NaN } }), /must be a number/);
 });
+
+test("protect, logo and redirect: a web request whose path was sent unnormalised is still guarded", async () => {
+  // Deno, and Bun for an absolute target, keep dot segments in request.url, and
+  // routers match on that. `new Request()` would clean them up, so stand in.
+  const raw = (url) => ({ url, method: "GET", headers: new Headers({ ...BROWSER }), body: null });
+  for (const [options, path] of [
+    [{ branding: { logo: "/logo.svg" } }, "/admin/x/../../logo.svg"],
+    [{ branding: { logo: "/logo.svg" } }, "/admin/x/%2e%2e/%2E%2E/logo.svg"],
+    [{ blocked: { redirect: "/denied" } }, "/admin/x/../../denied"],
+    [{ protect: (ctx) => !ctx.url.pathname.startsWith("/webhooks/") }, "/admin/../webhooks/x"],
+  ]) {
+    const g = mk(options);
+    assert.notEqual(await g.fetch(raw(ORIGIN + path), { ip: "203.0.113.9" }), null, path);
+    assert.equal(await g.fetch(raw(ORIGIN + new URL(ORIGIN + path).pathname), { ip: "203.0.113.9" }), null, `${path}, cleaned up`);
+  }
+});
+
+test("shield: a new second starting mid-request doesn't let a visitor in without a pass", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => ++now); // every reading is later, so seconds turn over between two of them
+  const g = mk({ shield: { maxNewPerSecond: 1, attackAt: 1e9 }, rateLimit: { challenges: 1e9, verifies: 1e9 }, clientLimit: false });
+  for (let i = 0; i < 5000; i++) assert.notEqual(await send(g, "/", BROWSER), null, `page load ${i}`);
+});
+
+test("challengeTTL that would expire every puzzle at once is refused", () => {
+  for (const challengeTTL of ["5m", "300", 0, -1, NaN, Infinity, null]) assert.throws(() => mk({ challengeTTL }), /challengeTTL/, String(challengeTTL));
+  mk({ challengeTTL: 1 });
+});

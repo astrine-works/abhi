@@ -59,8 +59,9 @@ table inet abhi_cf {
 	chain input {
 		type filter hook input priority filter - 5; policy accept;
 
-		# Only filter ports 80 and 443. Other ports (SSH, etc.) are untouched.
-		tcp dport { 80, 443 } jump web
+		# Only filter ports 80 and 443, TCP and UDP (HTTP/3). Other ports
+		# (SSH, etc.) are untouched.
+		meta l4proto { tcp, udp } th dport { 80, 443 } jump web
 	}
 
 	chain web {

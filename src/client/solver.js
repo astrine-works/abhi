@@ -43,6 +43,15 @@ export async function post(url, body) {
 
 let pool = null;
 let hello = null;
+let policy;
+
+// A page that requires Trusted Types takes no plain string as a worker's URL.
+// Throws where the page doesn't allow our policy's name: then no workers.
+function scriptURL(url) {
+  if (!globalThis.trustedTypes) return url;
+  policy ??= trustedTypes.createPolicy("abhi", { createScriptURL: (u) => u });
+  return policy.createScriptURL(url);
+}
 
 // Start workers early (before the challenge is even needed) so their
 // startup overlaps with signal collection.
@@ -51,20 +60,22 @@ export function warmup(prefix, version) {
   const size = Math.max(2, Math.min(8, (navigator.hardwareConcurrency | 0) || 4));
   pool = [];
   hello = new Promise((resolve) => {
-    let done = false;
-    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    let done = false, timer = 0;
+    const finish = (v) => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
     try {
+      const url = scriptURL(`${prefix}/w.js?v=${version}`);
       for (let i = 0; i < size; i++) {
-        const w = new Worker(`${prefix}/w.js?v=${version}`);
+        const w = new Worker(url);
         w.onmessage = (e) => { if (e.data && e.data.t === "hi") finish(e.data); };
         w.onerror = () => finish(null);
         pool.push(w);
       }
+      // A worker that can't load says so at once. Silence is a slow network.
+      timer = setTimeout(finish, 15_000, null);
     } catch {
       pool = [];
       finish(null);
     }
-    setTimeout(() => finish(null), 3000);
   });
   return hello;
 }
@@ -75,7 +86,7 @@ export function shutdown() {
   hello = null;
 }
 
-// Resolves to an array of nonces. onProgress(fraction 0..1).
+// Resolves to an array of nonces. onProgress(fraction 0..1, sub-puzzles solved).
 export async function solve(ch, onProgress) {
   const seed = unb64u(ch.s);
   const E = 2 ** ch.b;
@@ -85,7 +96,7 @@ export async function solve(ch, onProgress) {
   const report = () => {
     let p = solved;
     for (let i = 0; i < ch.c; i++) if (found[i] === undefined) p += 1 - Math.exp(-tries[i] / E);
-    onProgress(Math.min(1, p / ch.c));
+    onProgress(Math.min(1, p / ch.c), solved);
   };
 
   const info = await hello;
@@ -115,9 +126,12 @@ export async function solve(ch, onProgress) {
     });
   }
 
-  // Main-thread fallback: ~12ms slices so the page stays responsive.
+  // Main-thread fallback: ~12ms slices so the page stays responsive. Between
+  // them a message, not a timer: background tabs run those once a second or less.
   const fn = fastScrypt(ch.n, ch.r);
   const rnd = new Uint32Array(1);
+  const { port1, port2 } = new MessageChannel();
+  const pause = () => new Promise((r) => { port1.onmessage = r; port2.postMessage(0); });
   for (let i = 0; i < ch.c; i++) {
     crypto.getRandomValues(rnd);
     let nonce = rnd[0], a = 0;
@@ -132,8 +146,9 @@ export async function solve(ch, onProgress) {
       tries[i] = a;
       if (hit) { found[i] = nonce; solved++; report(); break; }
       report();
-      await new Promise((r) => setTimeout(r, 0));
+      await pause();
     }
   }
+  port1.close();
   return found;
 }

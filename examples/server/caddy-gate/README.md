@@ -118,15 +118,15 @@ If Cloudflare is in front of Caddy:
 
 1. Uncomment `trusted_proxies` and `client_ip_headers` in the Caddyfile, so Caddy passes on the visitor's address and not Cloudflare's.
 2. Leave `trustProxy: 1` in `gate.mjs`. The Caddyfile sends the gate exactly one address, however many proxies are in front.
-3. Restrict ports 80 and 443 to Cloudflare's IP addresses so attackers can't bypass it. See [`abhi-cloudflare.nft`](../abhi-cloudflare.nft) for ready-made firewall rules.
+3. Restrict ports 80 and 443, TCP and UDP (HTTP/3), to Cloudflare's IP addresses so attackers can't bypass it. See [`abhi-cloudflare.nft`](../abhi-cloudflare.nft) for ready-made firewall rules.
 
 ## Flood resilience
 
 The gate is a single Node process. During a large flood through a CDN, thousands of connections can pile up on port 3200 faster than one core can drain them. When the listen queue is full, Caddy can't connect and returns 502 to everyone.
 
-Three things in `gate.mjs` prevent this:
+Three things in the gate prevent this:
 
-1. **`guard.flooding(ip)` early-out.** Before the full middleware runs, flooding clients get a bare `429` with `Connection: close`. This is synchronous and nearly free, so the gate can reject tens of thousands of flood requests per second.
+1. **[`clientLimit`](../../../docs/configuration.md#clientlimit).** A client over it gets a bare `429` with `Connection: close` before abhi does any other work. People at the same address who have a pass can go on.
 2. **`server.maxConnections = 4096`.** When the cap is reached, Node refuses new TCP connections at the kernel level. This is essentially free and prevents unbounded pile-up.
 3. **`server.headersTimeout` and `server.requestTimeout`.** Stalled connections are killed instead of holding a slot forever.
 

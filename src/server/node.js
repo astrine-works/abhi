@@ -25,6 +25,7 @@ const GRACE_MS = 1000; // for a new connection to ask for something, even when w
 const STUCK_MS = 5000; // without reading, before a connection may have to make room
 const MAX_LOOK = 32;
 const H2_OPEN = 2;     // http2.constants.NGHTTP2_STREAM_STATE_OPEN
+const PROGRESS = 16 * 1024; // sent within `stalledMs`, by a client that still reads
 
 export function harden(server, guard, options = {}) {
   const preset = PROTECTION_PRESETS[guard.config.protection] ?? PROTECTION_PRESETS.balanced;
@@ -129,7 +130,7 @@ export function harden(server, guard, options = {}) {
       if (!conn) return drop(socket);
       kill(conn);
     }
-    const conn = { socket, out: socket, client, site, peer: peer(socket), active: 0, req: null, streams: null, since: 0, deadline: 0, unsent: 0, stalled: 0 };
+    const conn = { socket, out: socket, client, site, peer: peer(socket), active: 0, req: null, streams: null, since: 0, deadline: 0, unsent: 0, sent: 0, replies: 0, stalled: 0 };
     conns.add(conn);
     count(client, 1);
     count(site, 1);
@@ -151,6 +152,13 @@ export function harden(server, guard, options = {}) {
   server.on("session", (session) => {
     const from = peer(session.socket);
     let conn;
+    // We answer these by ourselves: no sign that the client reads anything.
+    const answered = (bytes) => () => {
+      conn ??= handshakes.get(from);
+      if (conn) conn.replies += bytes;
+    };
+    session.on("ping", answered(17));
+    session.on("remoteSettings", answered(9));
     session.on("stream", (stream, headers) => {
       conn ??= handshakes.get(from);
       if (!conn) return;
@@ -194,7 +202,12 @@ export function harden(server, guard, options = {}) {
     for (const conn of conns) {
       let unsent = conn.out.writableLength;
       if (conn.streams) for (const stream of conn.streams) unsent += stream.writableLength;
-      if (!unsent || unsent !== conn.unsent) { conn.unsent = unsent; conn.stalled = now; stuck.delete(conn); }
+      // One big write keeps its length until all of it is out, so also look at
+      // what the kernel has taken. Node has no public way to ask.
+      const handle = conn.socket._handle;
+      const sent = handle ? handle.bytesWritten - handle.writeQueueSize - conn.replies : 0;
+      const moved = sent - conn.sent >= PROGRESS;
+      if (!unsent || moved || unsent !== conn.unsent) { conn.unsent = unsent; conn.sent = sent; conn.stalled = now; stuck.delete(conn); }
       else if (now - conn.stalled >= opt.stalledMs) kill(conn);
       else if (now - conn.stalled >= STUCK_MS) stuck.add(conn);
     }

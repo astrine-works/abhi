@@ -178,10 +178,10 @@ Always pass the visitor's IP address. Without it, abhi can't rate limit or ban a
 ### Only protect part of a site
 
 ```js
-abhi({ secret, protect: (ctx) => ctx.url.pathname.toLowerCase().startsWith("/members/") });
+abhi({ secret, protect: (ctx) => /^\/members(\/|$)/i.test(ctx.url.pathname) });
 ```
 
-Return true for what should be protected. Lower-case the path first: Express and some other routers treat `/Members/` the same as `/members/`. Mount abhi for the whole site and choose here. If you'd rather mount it under one path, read about [prefix](configuration.md#prefix) first.
+Return true for what should be protected. This covers `/members` and everything below it. The `i` ignores case, because Express and some other routers treat `/Members` the same as `/members`. Mount abhi for the whole site and choose here. If you'd rather mount it under one path, read about [prefix](configuration.md#prefix) first.
 
 ## Check that it works
 
