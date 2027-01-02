@@ -12,7 +12,7 @@
 // small CSS engine for exactly these rules gets through (a hundred dense lines
 // did, in testing), and so does a real browser under a program's control.
 //
-// Checked in Chrome 87 and 150, Firefox 78 and 161, and WebKitGTK. After a
+// Measured here in Chrome for Testing 151.0.7922.34 and Firefox 162.0.1; WebKitGTK 2.54.3 was checked in PR review. Flex gap is required (Safari 14.1+, iOS 14.5+). After a
 // change here, check again: scripts/probe.mjs. No text or fonts (visitors change
 // their size), no borders (they snap to device pixels) and no media queries.
 
@@ -81,7 +81,7 @@ function attempt(rnd) {
     const node = [css, out, 0];
     const [I, B] = wm ? [ch, cw] : [cw, ch];
     // `r`: [along, across, size along, size across]. Without it: not measured.
-    const item = (r) => {
+    const item = (r, itemDeg) => {
       const c = style(rnd, vars, flow);
       const el = [c, [], r ? 1 : 0];
       out.push(el);
@@ -89,7 +89,12 @@ function attempt(rnd) {
         const [i, b, iw, bh] = r;
         const [xa, ya] = point(i, b), [xb, yb] = point(i + iw, b + bh);
         const left = Math.min(xa, xb), top = Math.min(ya, yb), bw = Math.abs(xa - xb), bt = Math.abs(ya - yb);
-        const inside = (x, y) => place(...turned(left + x, top + y));
+        const itemTurn = itemDeg ? (() => {
+          const rad = itemDeg * Math.PI / 180, cos = Math.cos(rad), sin = Math.sin(rad);
+          const ox = bw / 2, oy = bt / 2;
+          return (x, y) => { const px = x - ox, py = y - oy; return [cos * px - sin * py + ox, sin * px + cos * py + oy]; };
+        })() : (x, y) => [x, y];
+        const inside = (x, y) => { const [tx, ty] = itemTurn(x, y); return place(...turned(left + tx, top + ty)); };
         const corners = [inside(0, 0), inside(bw, 0), inside(0, bt), inside(bw, bt)];
         const x = Math.min(...corners.map((p) => p[0])), y = Math.min(...corners.map((p) => p[1]));
         boxes.push(x, y, Math.max(...corners.map((p) => p[0])) - x, Math.max(...corners.map((p) => p[1])) - y);
@@ -176,7 +181,7 @@ function style(rnd, inherited, flow) {
   function length(v, base, depth = 0) {
     const other = 3 + rnd(80);
     const inner = (x) => (depth ? `${fix(x)}px` : length(x, base, 1));
-    switch (rnd(10)) {
+    switch (rnd(9)) {
       case 0: case 1: if (base) return `${fix((v / base) * 100)}%`; break;
       case 2: return `calc(${inner(v - other)} + ${other}px)`;
       case 3: return `calc(${inner(v + other)} - ${other}px)`;
@@ -227,7 +232,7 @@ function transform(rnd, css, w, h) {
   css.put("transform-origin", `${css.length(ox, w)} ${css.length(oy, h)}`);
   const steps = [], names = [];
   for (let n = 1 + rnd(2); n > 0; n--) {
-    const kind = rnd(4);
+    const kind = rnd(6);
     if (kind === 0) {
       const deg = 5 * (1 + rnd(71)), t = (deg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t);
       names.push(rnd(2) ? `rotate(${deg}deg)` : `rotate(${fix(deg / 360)}turn)`);
@@ -240,10 +245,18 @@ function transform(rnd, css, w, h) {
       const a = rnd(120) - 60, b = rnd(120) - 60;
       names.push(`translate(${css.length(a, w)},${css.length(b, h)})`);
       steps.push((x, y) => [x + a, y + b]);
-    } else {
+    } else if (kind === 3) {
       const a = (rnd(9) - 4) / 10, b = (rnd(9) - 4) / 10;
       names.push(`matrix(1,${a},${b},1,0,0)`);
       steps.push((x, y) => [x + b * y, a * x + y]);
+    } else if (kind === 4) {
+      const deg = 5 + rnd(30), t = (deg * Math.PI) / 180, tan = Math.tan(t);
+      names.push(`skewX(${deg}deg)`);
+      steps.push((x, y) => [x + tan * y, y]);
+    } else {
+      const deg = 5 + rnd(30), t = (deg * Math.PI) / 180, tan = Math.tan(t);
+      names.push(`skewY(${deg}deg)`);
+      steps.push((x, y) => [x, tan * x + y]);
     }
   }
   css.put("transform", names.join(" "));
@@ -258,56 +271,102 @@ function transform(rnd, css, w, h) {
 // -------------------------------------------------------------- layout rules
 // Each gets the container's content box, `I` along the text and `B` across it.
 
-// Flexible lengths, lines, order and alignment.
+// Flexible lengths, lines, order, alignment, gap and cross-axis distribution.
 function flex({ rnd, css, item, I, B }) {
   const column = rnd(3) === 0, back = rnd(3) === 0, wrap = !column && rnd(2) === 0, up = wrap && rnd(3) === 0;
   const [M, C] = column ? [B, I] : [I, B];
   css.put("display", "flex");
   css.put("flex-direction", (column ? "column" : "row") + (back ? "-reverse" : ""));
-  if (wrap) { css.put("flex-wrap", up ? "wrap-reverse" : "wrap"); css.put("align-content", "flex-start"); }
+
+  // Gap between items (main axis) and between lines (cross axis).
+  const mainGap = Math.round(M * (2 + rnd(6)) / 100);
+  const crossGap = wrap ? Math.round(C * (2 + rnd(5)) / 100) : 0;
+  const rg = column ? mainGap : crossGap, cg = column ? crossGap : mainGap;
+  if (rnd(3) === 0) { css.put("row-gap", rg ? css.length(rg) : "0"); css.put("column-gap", cg ? css.length(cg) : "0"); }
+  else css.put("gap", `${rg ? css.length(rg) : "0"} ${cg ? css.length(cg) : "0"}`);
+
+  const acNames = ["flex-start", "center", "flex-end", "space-between", "space-around"];
+  const ac = wrap ? 1 + rnd(acNames.length - 1) : 0;
+  // `place-content` is a shorthand for both align-content and justify-content.
+  const placeContent = wrap && rnd(3) === 0;
+  if (wrap) {
+    css.put("flex-wrap", up ? "wrap-reverse" : "wrap");
+    if (placeContent) css.put("place-content", acNames[ac]);
+    else css.put("align-content", acNames[ac]);
+  }
   const grows = rnd(3) > 0;
-  const justify = grows ? 0 : rnd(6);
+  const justify = placeContent ? ac : grows ? 0 : rnd(6);
   if (justify) css.put("justify-content", ["", "center", "flex-end", "space-between", "space-around", "space-evenly"][justify]);
 
   const n = 3;
   const items = Array.from({ length: n }, (_, at) => {
     const base = Math.round(M * (0.08 + rnd(wrap ? 40 : 28) / 100));
-    const it = { at, order: rnd(3) - 1, base, grow: grows ? rnd(4) : 0, shrink: justify ? 1 + rnd(3) : rnd(3), before: rnd(3) ? 0 : Math.round((M * rnd(10)) / 100), max: Infinity, cross: 0, align: 0 };
+    const it = { at, order: rnd(3) - 1, base, grow: grows ? rnd(4) : 0, shrink: justify ? 1 + rnd(3) : rnd(3), before: rnd(3) ? 0 : Math.round((M * rnd(10)) / 100), max: Infinity, min: 0, cross: 0, align: 0, autoEnd: false };
     if (it.grow && rnd(3) === 0) it.max = base + rnd(40);
-    if (wrap || rnd(2)) { it.cross = Math.round(C * (0.15 + rnd(25) / 100)); it.align = rnd(4); }
+    if (it.shrink && !it.grow && rnd(3) === 0) it.min = Math.round(base * (0.4 + rnd(40) / 100));
+
+    else if (wrap || rnd(2)) { it.cross = Math.round(C * (0.15 + rnd(25) / 100)); it.align = rnd(4); }
+    if (!justify && !wrap && rnd(5) === 0) it.autoEnd = true;
     return it;
   });
 
   const lines = [[]];
   let used = 0;
   for (const it of items.slice().sort((a, b) => a.order - b.order || a.at - b.at)) {
-    if (wrap && used && Math.abs(used + it.base + it.before - M) < NEAR) it.base += it.base > 20 ? -2 * NEAR : 2 * NEAR;
+    const lineLen = lines[lines.length - 1].length;
+    const gapBefore = lineLen > 0 ? mainGap : 0;
+    if (wrap && used && Math.abs(used + gapBefore + it.base + it.before - M) < NEAR) it.base += it.base > 20 ? -2 * NEAR : 2 * NEAR;
     it.max = Math.max(it.max, it.base);
     const outer = it.base + it.before;
-    if (wrap && used && used + outer > M) { lines.push([]); used = 0; }
+    if (wrap && used && used + gapBefore + outer > M) { lines.push([]); used = 0; }
     lines[lines.length - 1].push(it);
-    used += outer;
+    used += (lines[lines.length - 1].length > 1 ? mainGap : 0) + outer;
   }
-  let across = 0;
-  for (const line of lines) {
-    resolve(line, M);
-    const height = wrap ? Math.max(...line.map((it) => it.cross)) : C;
-    const free = Math.max(0, M - line.reduce((s, it) => s + it.size + it.before, 0)), k = line.length;
-    let [m, gap] = [[0, 0], [free / 2, 0], [free, 0], k > 1 ? [0, free / (k - 1)] : [0, 0], [free / k / 2, free / k], [free / (k + 1), free / (k + 1)]][justify];
-    for (const it of line) {
+
+  // Cross-axis sizing and align-content distribution.
+  const lineHeights = lines.map((line) => wrap ? Math.max(...line.map((it) => it.cross)) : C);
+  const nLines = lines.length;
+  const linesSize = lineHeights.reduce((s, h) => s + h, 0) + crossGap * Math.max(0, nLines - 1);
+  const crossFree = Math.max(0, C - linesSize);
+  let acStart = 0, acExtra = 0;
+  if (ac === 1) acStart = crossFree / 2;
+  else if (ac === 2) acStart = crossFree;
+  else if (ac === 3 && nLines > 1) acExtra = crossFree / (nLines - 1);
+  else if (ac === 4) { acExtra = crossFree / nLines; acStart = acExtra / 2; }
+
+  let across = acStart;
+  for (let li = 0; li < nLines; li++) {
+    const line = lines[li];
+    const gaps = mainGap * Math.max(0, line.length - 1);
+    resolve(line, M - gaps);
+    const height = lineHeights[li];
+    const free = Math.max(0, M - line.reduce((s, it) => s + it.size + it.before, 0) - gaps), k = line.length;
+    const autoCount = line.filter((it) => it.autoEnd).length;
+    const hasAuto = autoCount > 0;
+    let [m, jGap] = hasAuto ? [0, 0] : [[0, 0], [free / 2, 0], [free, 0], k > 1 ? [0, free / (k - 1)] : [0, 0], [free / k / 2, free / k], [free / (k + 1), free / (k + 1)]][justify];
+    let autoFree = hasAuto ? free : 0;
+    const autoShare = hasAuto ? free / autoCount : 0;
+    for (let ki = 0; ki < k; ki++) {
+      const it = line[ki];
+      if (ki > 0) m += mainGap;
       m += it.before;
       const c = it.cross || height;
-      const shift = [0, 0, (height - c) / 2, height - c][it.align]; // stretch doesn't apply to a set size
+      const shift = [0, 0, (height - c) / 2, height - c][it.align];
       const x = back ? M - m - it.size : m;
       const y = up ? C - across - shift - c : across + shift;
       it.r = column ? [y, x, c, it.size] : [x, y, it.size, c];
-      m += it.size + gap;
+      m += it.size + jGap;
+      if (it.autoEnd && autoFree > 0) { m += autoShare; autoFree -= autoShare; }
     }
-    across += height;
+    across += height + crossGap + acExtra;
   }
 
   for (const it of items) {
-    const c = item(it.r);
+    const raw = rnd(21) - 10;
+    const deg = raw === 0 ? (rnd(2) ? 3 : -3) : raw;
+    const c = item(it.r, deg);
+    c.put("transform", `rotate(${deg}deg)`);
+    c.put("transform-origin", "center");
     if (rnd(2)) c.put("flex", `${it.grow} ${it.shrink} ${c.length(it.base, M)}`);
     else {
       c.put("flex-grow", it.grow);
@@ -318,13 +377,14 @@ function flex({ rnd, css, item, I, B }) {
     const side = column ? (back ? "margin-block-end" : "margin-block-start") : back ? "margin-inline-end" : "margin-inline-start";
     if (it.before) c.size(side, it.before, I);
     if (it.max < Infinity) c.size(column ? "max-block-size" : "max-inline-size", it.max, M);
+    if (it.min) c.size(column ? "min-block-size" : "min-inline-size", it.min, M);
     if (it.cross) c.size(column ? "inline-size" : "block-size", it.cross, C);
     if (it.align) c.put("align-self", ["", "flex-start", "center", "flex-end"][it.align]);
+    if (it.autoEnd) { const aeSide = column ? (back ? "margin-block-start" : "margin-block-end") : back ? "margin-inline-start" : "margin-inline-end"; c.put(aeSide, "auto"); }
   }
 }
 
-// "Resolving flexible lengths" from the flexbox spec, for items without a minimum.
-// Growing only runs into maximums, and shrinking only into zero.
+// "Resolving flexible lengths" from the flexbox spec with min/max clamping.
 function resolve(line, M) {
   const room = M - line.reduce((s, it) => s + it.base + it.before, 0);
   const factor = (it) => (room > 0 ? it.grow : it.shrink * it.base);
@@ -339,8 +399,9 @@ function resolve(line, M) {
     let clamped = false;
     for (const it of open) {
       const size = it.base + (free * factor(it)) / sum;
-      it.over = size > it.max || size < 0;
-      it.size = Math.max(0, Math.min(size, it.max));
+      const lo = it.min || 0;
+      it.over = size > it.max || size < lo;
+      it.size = Math.max(lo, Math.min(size, it.max));
       clamped ||= it.over;
     }
     open = clamped ? open.filter((it) => !it.over) : [];
@@ -461,7 +522,9 @@ function inline({ rnd, css, item, I, B, wm }) {
     b += height;
   }
   for (const it of items) {
-    const c = item(it.r);
+    const raw = rnd(15) - 7, iDeg = raw === 0 ? (rnd(2) ? 2 : -2) : raw;
+    const c = item(it.r, iDeg);
+    c.put("transform", `rotate(${iDeg}deg)`); c.put("transform-origin", "center");
     c.put("display", "inline-block");
     c.put("vertical-align", it.low ? "bottom" : "top");
     c.size("inline-size", it.w, I);
@@ -493,8 +556,10 @@ function float({ rnd, item, I, B, rtl }) {
     while (placed.some((p) => Math.abs(p.y + p.h - y - h) < NEAR)) h += NEAR;
     top = y;
     placed.push({ right, x, y, w, h });
-    const c = item([rtl ? I - x - w : x, y, w, h]);
-    c.put("float", right ? "right" : "left"); // these two ignore the text direction
+    const fRaw = rnd(15) - 7, fDeg = fRaw === 0 ? (rnd(2) ? 2 : -2) : fRaw;
+    const c = item([rtl ? I - x - w : x, y, w, h], fDeg);
+    c.put("transform", `rotate(${fDeg}deg)`); c.put("transform-origin", "center");
+    c.put("float", right ? "right" : "left");
     if (clear) c.put("clear", ["", "left", "right", "both"][clear]);
     c.size("inline-size", w, I);
     c.size("block-size", h, B);
@@ -510,7 +575,10 @@ function block({ rnd, item, I, B }) {
     const before = rnd(50) - 12, after = rnd(50) - 12;
     more = Math.max(more, before); less = Math.min(less, before);
     const how = rnd(4), start = Math.round((I * rnd(20)) / 100), w = how ? Math.round(I * (0.3 + rnd(40) / 100)) : I - start;
-    const c = item(empty ? null : [[start, start, (I - w) / 2, I - w][how], b + more + less, w, h]);
+    const bRaw = rnd(15) - 7, bDeg = bRaw === 0 ? (rnd(2) ? 2 : -2) : bRaw;
+    const r = empty ? null : [[start, start, (I - w) / 2, I - w][how], b + more + less, w, h];
+    const c = item(r, r ? bDeg : undefined);
+    if (r) { c.put("transform", `rotate(${bDeg}deg)`); c.put("transform-origin", "center"); }
     c.size("margin-block-start", before, I);
     c.size("margin-block-end", after, I);
     if (!empty) {
