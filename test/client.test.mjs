@@ -98,6 +98,7 @@ test("the widget works under Trusted Types, and forgets its token when Back rest
     document: { createElement: () => new Node(), createElementNS: () => new Node(), documentElement: new Node() },
     window: {},
     screen: {},
+    Navigator: class {},
     navigator: { hardwareConcurrency: 2 },
     Worker: undefined,
     fetch: async () => Response.json(replies.shift()),
